@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Lumina 播放器
+GenericName=多媒体播放器
+Comment=播放本地音频和视频
+Exec=LuminaQt %F
+Terminal=false
+Categories=AudioVideo;Player;Audio;Video;
+Keywords=player;audio;video;播放器;
+MimeType=video/mp4;video/x-matroska;video/webm;video/x-msvideo;audio/mpeg;audio/flac;audio/x-wav;audio/ogg;audio/mp4;

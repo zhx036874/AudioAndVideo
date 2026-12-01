@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lumina 播放器</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%234d6bff'/%3E%3Cpath d='M13 10l10 6-10 6z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="accent"></div>
+  <header id="header">
+    <nav class="menubar" aria-label="主菜单">
+      <details class="menu">
+        <summary>文件</summary>
+        <div class="menu-pop">
+          <button type="button" id="openFiles">打开文件…</button>
+          <button type="button" id="openDir">打开文件夹…</button>
+          <button type="button" id="addFiles">添加到列表…</button>
+          <button type="button" id="openUrl">打开网址…</button>
+          <button type="button" id="sampleVideo">示例视频</button>
+          <button type="button" id="sampleAudio">示例音频</button>
+          <button type="button" id="clearList">清空列表</button>
+        </div>
+      </details>
+      <details class="menu">
+        <summary>播放</summary>
+        <div class="menu-pop">
+          <button type="button" id="menuToggle">播放/暂停</button>
+          <button type="button" id="menuStop">停止</button>
+          <button type="button" id="menuPrev">上一项</button>
+          <button type="button" id="menuNext">下一项</button>
+          <button type="button" id="menuMute">静音</button>
+        </div>
+      </details>
+      <details class="menu">
+        <summary>视图</summary>
+        <div class="menu-pop">
+          <button type="button" id="toggleList">播放列表</button>
+          <button type="button" id="menuFull">全屏</button>
+        </div>
+      </details>
+      <details class="menu">
+        <summary>帮助</summary>
+        <div class="menu-pop">
+          <button type="button" id="showHelp">快捷键</button>
+          <button type="button" id="testTone">播放测试音</button>
+          <button type="button" id="showAbout">关于</button>
+        </div>
+      </details>
+    </nav>
+    <h1 id="title">Lumina</h1>
+    <p id="status">把音视频拖进来，或打开文件、网址</p>
+  </header>
+
+  <main>
+    <section id="stage" aria-label="播放画面">
+      <video id="player" playsinline preload="metadata"></video>
+      <div id="overlay">
+        <div id="ring" style="--p: 0"></div>
+        <p id="overlayTitle">尚未播放</p>
+        <p id="overlayHint">支持本地文件，也支持 http、https 地址</p>
+      </div>
+    </section>
+    <aside id="playlist">
+      <h2>播放列表</h2>
+      <ol id="list"></ol>
+      <p id="listEmpty">列表是空的</p>
+    </aside>
+  </main>
+
+  <footer id="controls">
+    <div class="seek-row">
+      <span id="position" class="time">00:00</span>
+      <input id="seek" type="range" min="0" max="10000" value="0" disabled aria-label="进度">
+      <span id="duration" class="time">00:00</span>
+    </div>
+    <div class="buttons">
+      <button type="button" id="prevBtn">上一项</button>
+      <button type="button" id="playBtn" class="primary">播放</button>
+      <button type="button" id="nextBtn">下一项</button>
+      <button type="button" id="stopBtn">停止</button>
+      <button type="button" id="muteBtn">静音</button>
+      <input id="volume" type="range" min="0" max="100" value="80" aria-label="音量">
+      <label class="rate-label">速度
+        <select id="rate" aria-label="速度">
+          <option value="0.5">0.50x</option>
+          <option value="0.75">0.75x</option>
+          <option value="1" selected>1.00x</option>
+          <option value="1.25">1.25x</option>
+          <option value="1.5">1.50x</option>
+          <option value="2">2.00x</option>
+        </select>
+      </label>
+      <button type="button" id="loopBtn">循环关</button>
+      <button type="button" id="fullBtn">全屏</button>
+    </div>
+  </footer>
+
+  <div id="context" hidden>
+    <button type="button" id="ctxPlay">播放</button>
+    <button type="button" id="ctxRemove">从列表移除</button>
+    <button type="button" id="ctxCopy">复制地址</button>
+  </div>
+
+  <dialog id="urlDialog">
+    <form>
+      <h3>打开网址</h3>
+      <input id="urlInput" type="text" list="urlHistory" placeholder="https://example.com/video.mp4" autocomplete="off" spellcheck="false">
+      <datalist id="urlHistory"></datalist>
+      <p>浏览器只播放 http、https。FTP 请用桌面版，它会先下载再播放。</p>
+      <p id="urlError" class="error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="urlPlay" class="primary">打开并播放</button>
+        <button type="button" id="urlAdd">加入列表</button>
+        <button type="button" id="urlCancel">取消</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="helpDialog">
+    <h3>快捷键</h3>
+    <pre id="helpText"></pre>
+    <form method="dialog"><button class="primary">关闭</button></form>
+  </dialog>
+
+  <dialog id="aboutDialog">
+    <h3>关于 Lumina</h3>
+    <p>这是浏览器版，用页面里的音视频播放本地文件和 http、https 地址。Windows 版 Lumina.exe 和 Qt 版 LuminaQt 仍然各自保留。</p>
+    <p>能播哪些格式，取决于当前浏览器，不是程序里另外带了一套解码器。</p>
+    <form method="dialog"><button class="primary">关闭</button></form>
+  </dialog>
+
+  <input id="fileInput" type="file" multiple hidden accept="video/*,audio/*,.m3u,.m3u8,.mp4,.webm,.mp3,.wav,.ogg,.m4a,.flac">
+  <input id="addInput" type="file" multiple hidden accept="video/*,audio/*,.m3u,.m3u8,.mp4,.webm,.mp3,.wav,.ogg,.m4a,.flac">
+  <input id="dirInput" type="file" webkitdirectory multiple hidden>
+  <script src="app.js"></script>
+</body>
+</html>
