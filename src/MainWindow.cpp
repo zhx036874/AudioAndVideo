@@ -7,6 +7,9 @@
 #include "Version.h"
 #include "resource.h"
 
+#include <commctrl.h>
+#include <magnification.h>
+#include <magnification.h>
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -17,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <string>
 
@@ -63,6 +67,8 @@ constexpr UINT IDM_LOOP_ONE = 41301;
 constexpr UINT IDM_LOOP_ALL = 41302;
 constexpr UINT IDM_TOGGLE_LIST = 41401;
 constexpr UINT IDM_FULLSCREEN = 41402;
+constexpr UINT IDM_ZOOM = 41404;
+constexpr UINT IDM_LOUPE = 41405;
 constexpr UINT IDM_ESCAPE = 41403;
 constexpr UINT IDM_TEST_TONE = 41501;
 constexpr UINT IDM_SHORTCUTS = 41502;
@@ -367,6 +373,26 @@ MainWindow::~MainWindow() {
         accel_ = nullptr;
     }
     fonts_.reset();
+    hideLoupe();
+    if (loupeHost_ != nullptr) {
+        DestroyWindow(loupeHost_);
+        loupeHost_ = nullptr;
+        loupeMag_ = nullptr;
+    }
+    if (loupeReady_) {
+        MagUninitialize();
+        loupeReady_ = false;
+    }
+}
+
+LRESULT CALLBACK LoupeHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_ERASEBKGND) {
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        FillRect(reinterpret_cast<HDC>(wp), &rc, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+        return 1;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 bool MainWindow::create() {
@@ -393,6 +419,17 @@ bool MainWindow::create() {
     video.lpszClassName = L"LuminaVideoView";
     if (RegisterClassExW(&video) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         Log::error(L"注册视频窗口类失败");
+        return false;
+    }
+
+    WNDCLASSEXW loupe{};
+    loupe.cbSize = sizeof(loupe);
+    loupe.lpfnWndProc = LoupeHostProc;
+    loupe.hInstance = instance_;
+    loupe.hCursor = LoadCursorW(nullptr, IDC_CROSS);
+    loupe.lpszClassName = L"LuminaLoupeHost";
+    if (RegisterClassExW(&loupe) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        Log::error(L"注册放大镜窗口类失败");
         return false;
     }
 
@@ -468,8 +505,15 @@ LRESULT CALLBACK MainWindow::VideoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     auto* self = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self != nullptr && msg == WM_PARENTNOTIFY && LOWORD(wp) == WM_CREATE) {
+        self->hookVideoChildren();
+    }
     if (msg == WM_PARENTNOTIFY && LOWORD(wp) == WM_LBUTTONDOWN && self != nullptr) {
         self->onVideoClick();
+    }
+    if (self != nullptr && msg == WM_MOUSEWHEEL) {
+        self->onVideoWheel(wp, lp);
+        return 0;
     }
     if (msg == WM_ERASEBKGND) {
         RECT rc{};
@@ -482,6 +526,58 @@ LRESULT CALLBACK MainWindow::VideoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         return TRUE;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK MainWindow::VideoChildProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
+    auto* self = reinterpret_cast<MainWindow*>(data);
+    if (self == nullptr) {
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    switch (msg) {
+    case WM_MOUSEWHEEL:
+        self->onVideoWheel(wp, lp);
+        return 0;
+    case WM_LBUTTONDOWN:
+        if (self->beginVideoPan(hwnd, lp)) {
+            return 0;
+        }
+        break;
+    case WM_MOUSEMOVE:
+        if (self->moveVideoPan(hwnd, lp)) {
+            return 0;
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (self->endVideoPan(hwnd)) {
+            return 0;
+        }
+        break;
+    case WM_SETCURSOR:
+        if (self->cursorHidden()) {
+            SetCursor(nullptr);
+            return TRUE;
+        }
+        if (self->frameZoom_.active() && self->canPauseZoom()) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+            return TRUE;
+        }
+        break;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, VideoChildProc, 1);
+        break;
+    default:
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+BOOL CALLBACK MainWindow::HookVideoChild(HWND child, LPARAM lp) {
+    auto* self = reinterpret_cast<MainWindow*>(lp);
+    if (child != nullptr && self != nullptr) {
+        SetWindowSubclass(child, VideoChildProc, 1, reinterpret_cast<DWORD_PTR>(self));
+        EnumChildWindows(child, HookVideoChild, lp);
+    }
+    return TRUE;
 }
 
 LRESULT MainWindow::handle(UINT msg, WPARAM wp, LPARAM lp) {
@@ -668,6 +764,12 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wp, LPARAM lp) {
             case Hot::Loop:
                 cycleRepeat();
                 break;
+            case Hot::Zoom:
+                stepVideoZoom();
+                break;
+            case Hot::Loupe:
+                toggleLoupe();
+                break;
             case Hot::List:
                 togglePlaylist();
                 break;
@@ -723,6 +825,10 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wp, LPARAM lp) {
             scroll_ -= (delta / WHEEL_DELTA) * 3;
             clampScroll();
             invalidate();
+        } else if (loupeOn_ && PtInRect(&lay_.video, point) && player_ && player_->hasVideo()) {
+            setLoupeZoom(NextLoupeZoom(loupeZoom_, delta > 0 ? 1 : -1));
+        } else if (PtInRect(&lay_.video, point) && canPauseZoom()) {
+            zoomAtClient(point, delta / WHEEL_DELTA);
         } else {
             changeVolume(delta > 0 ? 0.05f : -0.05f);
         }
@@ -824,6 +930,8 @@ void MainWindow::createMenu() {
     HMENU view = CreatePopupMenu();
     AppendMenuW(view, MF_STRING, IDM_TOGGLE_LIST, L"播放列表\tCtrl+L");
     AppendMenuW(view, MF_STRING, IDM_FULLSCREEN, L"全屏\tF");
+    AppendMenuW(view, MF_STRING, IDM_ZOOM, L"放大画面");
+    AppendMenuW(view, MF_STRING, IDM_LOUPE, L"放大镜");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(view), L"视图");
 
     HMENU help = CreatePopupMenu();
@@ -959,6 +1067,7 @@ void MainWindow::onCommand(UINT id) {
             player_->pause();
         } else if (!player_->path().empty() && (player_->state() == PlayerState::Paused || player_->state() == PlayerState::Stopped ||
                                                 player_->state() == PlayerState::Ended)) {
+            resetVideoZoom();
             player_->play();
         } else if (playlist_.current() >= 0) {
             playIndex(playlist_.current(), true);
@@ -971,6 +1080,7 @@ void MainWindow::onCommand(UINT id) {
         }
         break;
     case IDM_STOP:
+        resetVideoZoom();
         if (player_) {
             player_->stop();
         }
@@ -1059,6 +1169,12 @@ void MainWindow::onCommand(UINT id) {
         break;
     case IDM_FULLSCREEN:
         toggleFullscreen();
+        break;
+    case IDM_ZOOM:
+        stepVideoZoom();
+        break;
+    case IDM_LOUPE:
+        toggleLoupe();
         break;
     case IDM_ESCAPE:
         if (fullscreen_) {
@@ -1338,6 +1454,22 @@ void PaintUi(MainWindow& window, Gdiplus::Graphics& g) {
         }
         FillRound(g, RF(window.lay_.speed), static_cast<float>(window.scale(8)), buttonColor(MainWindow::Hot::Speed, kPanel));
         DrawLabel(g, window.fonts_->small.get(), FormatRate(window.rate_), RF(window.lay_.speed), kText, Gdiplus::StringAlignmentCenter);
+        FillRound(g, RF(window.lay_.zoom), static_cast<float>(window.scale(8)), buttonColor(MainWindow::Hot::Zoom, window.frameZoom_.active() ? kOn : kPanel));
+        std::wstring zoomText = L"放大";
+        if (window.frameZoom_.active()) {
+            wchar_t zoomBuf[16]{};
+            swprintf_s(zoomBuf, L"%.1f×", window.frameZoom_.zoom);
+            zoomText = zoomBuf;
+        }
+        DrawLabel(g, window.fonts_->small.get(), zoomText, RF(window.lay_.zoom), window.frameZoom_.active() ? kAccent : kText, Gdiplus::StringAlignmentCenter);
+        FillRound(g, RF(window.lay_.loupe), static_cast<float>(window.scale(8)), buttonColor(MainWindow::Hot::Loupe, window.loupeOn_ ? kOn : kPanel));
+        std::wstring loupeText = L"放大镜";
+        if (window.loupeOn_) {
+            wchar_t loupeBuf[16]{};
+            swprintf_s(loupeBuf, L"%.0f×镜", window.loupeZoom_);
+            loupeText = loupeBuf;
+        }
+        DrawLabel(g, window.fonts_->small.get(), loupeText, RF(window.lay_.loupe), window.loupeOn_ ? kAccent : kText, Gdiplus::StringAlignmentCenter);
         FillRound(g, RF(window.lay_.loop), static_cast<float>(window.scale(8)), buttonColor(MainWindow::Hot::Loop, window.repeat_ == RepeatMode::Off ? kPanel : kOn));
         DrawLabel(g, window.fonts_->small.get(), LoopLabel(window.repeat_), RF(window.lay_.loop), window.repeat_ == RepeatMode::Off ? kText : kAccent,
                   Gdiplus::StringAlignmentCenter);
@@ -1346,6 +1478,7 @@ void PaintUi(MainWindow& window, Gdiplus::Graphics& g) {
 
 void MainWindow::onTimer() {
     pollCursor();
+    updateLoupe();
     const bool playing = player_ && player_->state() == PlayerState::Playing;
     if (fullscreen_ && playing && !seeking_ && !volumeDrag_ && pressed_ == Hot::None) {
         if (chrome_ && lastActivity_ != 0 && GetTickCount() - lastActivity_ > 2200) {
@@ -1384,11 +1517,17 @@ void MainWindow::onNotice(const PlayerNotice& notice) {
     if (notice.ended) {
         PostMessageW(hwnd_, WM_PLAY_ENDED, 0, 0);
     }
+    if (notice.state == PlayerState::Playing || notice.state == PlayerState::Opening || notice.state == PlayerState::Stopped ||
+        notice.state == PlayerState::Closed || notice.state == PlayerState::Error) {
+        resetVideoZoom();
+    }
     if (!notice.error.empty()) {
         setStatus(notice.error, true);
     } else if (notice.state == PlayerState::Playing) {
         status_.clear();
         statusError_ = false;
+    } else if (notice.state == PlayerState::Paused && notice.hasVideo) {
+        setStatus(L"已暂停，滚轮或「放大」可以放大这一帧", false, 3500);
     } else if (notice.state == PlayerState::Opening) {
         setStatus(L"正在打开…", false, 15000);
     }
@@ -1400,6 +1539,7 @@ void MainWindow::onNotice(const PlayerNotice& notice) {
     if (video_ != nullptr) {
         ShowWindow(video_, player_ && player_->hasVideo() ? SW_SHOW : SW_HIDE);
     }
+    hookVideoChildren();
     layout();
     if (notice.hasVideo && notice.state == PlayerState::Playing) {
         SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
@@ -1435,6 +1575,298 @@ void MainWindow::onVideoClick() {
     } else {
         lastVideoClick_ = now;
     }
+}
+
+bool MainWindow::canPauseZoom() const {
+    if (!player_ || !player_->hasVideo()) {
+        return false;
+    }
+    const PlayerState state = player_->state();
+    return state == PlayerState::Paused || state == PlayerState::Ended;
+}
+
+void MainWindow::resetVideoZoom() {
+    const bool was = frameZoom_.active();
+    frameZoom_ = {};
+    videoPanning_ = false;
+    videoPanMoved_ = false;
+    videoPanHwnd_ = nullptr;
+    if (player_) {
+        player_->setVideoCrop(0.f, 0.f, 1.f, 1.f);
+    }
+    if (was) {
+        invalidate();
+    }
+}
+
+void MainWindow::applyVideoZoom(const FrameZoom& next) {
+    frameZoom_ = Normalized(next);
+    if (player_) {
+        player_->setVideoCrop(frameZoom_.left, frameZoom_.top, frameZoom_.left + frameZoom_.width(), frameZoom_.top + frameZoom_.height());
+    }
+    if (frameZoom_.active()) {
+        wchar_t text[64]{};
+        swprintf_s(text, L"已放大 %.1f×，拖动查看，播放后恢复", frameZoom_.zoom);
+        setStatus(text, false, 8000);
+    } else {
+        setStatus(L"已恢复原始画面", false, 1500);
+    }
+    invalidate();
+}
+
+void MainWindow::zoomAtClient(POINT client, int steps) {
+    if (steps == 0 || !canPauseZoom()) {
+        return;
+    }
+    const float px = static_cast<float>(client.x - lay_.video.left);
+    const float py = static_cast<float>(client.y - lay_.video.top);
+    const float boxW = static_cast<float>(lay_.video.right - lay_.video.left);
+    const float boxH = static_cast<float>(lay_.video.bottom - lay_.video.top);
+    int nativeW = 0;
+    int nativeH = 0;
+    player_->nativeVideoSize(nativeW, nativeH);
+    float nx = 0.f;
+    float ny = 0.f;
+    if (!PictureCursor(boxW, boxH, static_cast<float>(nativeW), static_cast<float>(nativeH), px, py, nx, ny)) {
+        return;
+    }
+    const float factor = std::pow(1.25f, static_cast<float>(steps));
+    applyVideoZoom(ZoomAt(frameZoom_, frameZoom_.zoom * factor, nx, ny));
+}
+
+void MainWindow::panVideoPixels(int dx, int dy) {
+    if ((dx == 0 && dy == 0) || !canPauseZoom() || !frameZoom_.active()) {
+        return;
+    }
+    int nativeW = 0;
+    int nativeH = 0;
+    player_->nativeVideoSize(nativeW, nativeH);
+    const float boxW = static_cast<float>(lay_.video.right - lay_.video.left);
+    const float boxH = static_cast<float>(lay_.video.bottom - lay_.video.top);
+    const PictureFit fit = FitContain(boxW, boxH, static_cast<float>(nativeW), static_cast<float>(nativeH));
+    if (fit.w <= 1.f || fit.h <= 1.f) {
+        return;
+    }
+    const float du = -static_cast<float>(dx) / fit.w * frameZoom_.width();
+    const float dv = -static_cast<float>(dy) / fit.h * frameZoom_.height();
+    applyVideoZoom(PanBy(frameZoom_, du, dv));
+}
+
+void MainWindow::stepVideoZoom() {
+    if (!canPauseZoom()) {
+        setStatus(L"先暂停，再放大这一帧", false, 2500);
+        return;
+    }
+    float target = 2.f;
+    if (frameZoom_.zoom >= 7.f) {
+        target = 1.f;
+    } else if (frameZoom_.zoom >= 3.5f) {
+        target = 8.f;
+    } else if (frameZoom_.zoom >= 1.5f) {
+        target = 4.f;
+    }
+    applyVideoZoom(ZoomAt(frameZoom_, target, 0.5f, 0.5f));
+}
+
+void MainWindow::onVideoWheel(WPARAM wp, LPARAM lp) {
+    POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    ScreenToClient(hwnd_, &point);
+    if (!PtInRect(&lay_.video, point)) {
+        return;
+    }
+    const int steps = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
+    if (steps == 0) {
+        return;
+    }
+    if (loupeOn_ && player_ && player_->hasVideo()) {
+        setLoupeZoom(NextLoupeZoom(loupeZoom_, steps > 0 ? 1 : -1));
+        return;
+    }
+    zoomAtClient(point, steps);
+}
+
+void MainWindow::toggleLoupe() {
+    if (!loupeOn_ && (!player_ || !player_->hasVideo())) {
+        setStatus(L"先打开一段视频，再使用放大镜", false, 2500);
+        return;
+    }
+    loupeOn_ = !loupeOn_;
+    if (!loupeOn_) {
+        hideLoupe();
+        setStatus(L"已关闭放大镜", false, 1500);
+    } else {
+        ensureLoupe();
+        wchar_t text[64]{};
+        swprintf_s(text, L"放大镜 %.0f×，在画面上移动，滚轮改倍数", loupeZoom_);
+        setStatus(text, false, 4000);
+        updateLoupe();
+    }
+    invalidate();
+}
+
+void MainWindow::setLoupeZoom(float zoom) {
+    const float next = NextLoupeZoom(zoom, 0);
+    if (std::fabs(next - loupeZoom_) < 0.01f && loupeMag_ == nullptr) {
+        loupeZoom_ = next;
+        return;
+    }
+    loupeZoom_ = next;
+    if (loupeMag_ != nullptr) {
+        MAGTRANSFORM transform{};
+        transform.v[0][0] = loupeZoom_;
+        transform.v[1][1] = loupeZoom_;
+        transform.v[2][2] = 1.f;
+        MagSetWindowTransform(loupeMag_, &transform);
+    }
+    wchar_t text[48]{};
+    swprintf_s(text, L"放大镜 %.0f×", loupeZoom_);
+    setStatus(text, false, 1500);
+    invalidate();
+    updateLoupe();
+}
+
+void MainWindow::hideLoupe() {
+    if (loupeHost_ != nullptr) {
+        ShowWindow(loupeHost_, SW_HIDE);
+    }
+}
+
+void MainWindow::ensureLoupe() {
+    if (loupeHost_ != nullptr || hwnd_ == nullptr) {
+        return;
+    }
+    if (!loupeReady_) {
+        if (!MagInitialize()) {
+            setStatus(L"系统放大镜不可用", true);
+            loupeOn_ = false;
+            return;
+        }
+        loupeReady_ = true;
+    }
+    loupeSize_ = std::max(120, scale(168));
+    loupeHost_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                                 L"LuminaLoupeHost", L"", WS_POPUP, 0, 0, loupeSize_, loupeSize_, hwnd_, nullptr, instance_, nullptr);
+    if (loupeHost_ == nullptr) {
+        setStatus(L"无法创建放大镜", true);
+        loupeOn_ = false;
+        return;
+    }
+    SetLayeredWindowAttributes(loupeHost_, 0, 255, LWA_ALPHA);
+    const int inset = std::max(3, scale(4));
+    loupeMag_ = CreateWindowW(WC_MAGNIFIER, L"", WS_CHILD | WS_VISIBLE, inset, inset, loupeSize_ - inset * 2, loupeSize_ - inset * 2,
+                              loupeHost_, nullptr, instance_, nullptr);
+    if (loupeMag_ == nullptr) {
+        DestroyWindow(loupeHost_);
+        loupeHost_ = nullptr;
+        setStatus(L"无法创建放大镜", true);
+        loupeOn_ = false;
+        return;
+    }
+    HRGN region = CreateEllipticRgn(0, 0, loupeSize_, loupeSize_);
+    SetWindowRgn(loupeHost_, region, TRUE);
+    MAGTRANSFORM transform{};
+    transform.v[0][0] = loupeZoom_;
+    transform.v[1][1] = loupeZoom_;
+    transform.v[2][2] = 1.f;
+    MagSetWindowTransform(loupeMag_, &transform);
+    MagSetWindowFilterList(loupeMag_, MW_FILTERMODE_EXCLUDE, 1, &loupeHost_);
+}
+
+void MainWindow::updateLoupe() {
+    if (!loupeOn_ || hwnd_ == nullptr) {
+        return;
+    }
+    if (!player_ || !player_->hasVideo()) {
+        hideLoupe();
+        return;
+    }
+    ensureLoupe();
+    if (loupeHost_ == nullptr || loupeMag_ == nullptr) {
+        return;
+    }
+    POINT screen{};
+    if (!GetCursorPos(&screen)) {
+        return;
+    }
+    POINT client = screen;
+    ScreenToClient(hwnd_, &client);
+    const float px = static_cast<float>(client.x - lay_.video.left);
+    const float py = static_cast<float>(client.y - lay_.video.top);
+    const float boxW = static_cast<float>(lay_.video.right - lay_.video.left);
+    const float boxH = static_cast<float>(lay_.video.bottom - lay_.video.top);
+    int nativeW = 0;
+    int nativeH = 0;
+    player_->nativeVideoSize(nativeW, nativeH);
+    float nx = 0.f;
+    float ny = 0.f;
+    if (!PtInRect(&lay_.video, client) ||
+        !PictureCursor(boxW, boxH, static_cast<float>(nativeW), static_cast<float>(nativeH), px, py, nx, ny)) {
+        hideLoupe();
+        return;
+    }
+    const int size = std::max(120, scale(168));
+    if (size != loupeSize_) {
+        loupeSize_ = size;
+        const int inset = std::max(3, scale(4));
+        SetWindowPos(loupeMag_, nullptr, inset, inset, size - inset * 2, size - inset * 2, SWP_NOZORDER | SWP_NOACTIVATE);
+        HRGN region = CreateEllipticRgn(0, 0, size, size);
+        SetWindowRgn(loupeHost_, region, TRUE);
+    }
+    const int source = std::max(8, static_cast<int>(size / loupeZoom_));
+    RECT sourceRect{screen.x - source / 2, screen.y - source / 2, 0, 0};
+    sourceRect.right = sourceRect.left + source;
+    sourceRect.bottom = sourceRect.top + source;
+    SetWindowPos(loupeHost_, HWND_TOPMOST, screen.x - size / 2, screen.y - size / 2, size, size,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    MagSetWindowSource(loupeMag_, sourceRect);
+}
+
+bool MainWindow::beginVideoPan(HWND hwnd, LPARAM lp) {
+    if (!canPauseZoom() || !frameZoom_.active()) {
+        return false;
+    }
+    videoPanning_ = true;
+    videoPanMoved_ = false;
+    videoPanHwnd_ = hwnd;
+    videoPanLast_ = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    SetCapture(hwnd);
+    return true;
+}
+
+bool MainWindow::moveVideoPan(HWND hwnd, LPARAM lp) {
+    if (!videoPanning_ || hwnd != videoPanHwnd_) {
+        return false;
+    }
+    const int x = GET_X_LPARAM(lp);
+    const int y = GET_Y_LPARAM(lp);
+    const int dx = x - videoPanLast_.x;
+    const int dy = y - videoPanLast_.y;
+    videoPanLast_ = {x, y};
+    if (std::abs(dx) + std::abs(dy) > 2) {
+        videoPanMoved_ = true;
+    }
+    panVideoPixels(dx, dy);
+    return true;
+}
+
+bool MainWindow::endVideoPan(HWND hwnd) {
+    if (!videoPanning_ || hwnd != videoPanHwnd_) {
+        return false;
+    }
+    videoPanning_ = false;
+    videoPanHwnd_ = nullptr;
+    ReleaseCapture();
+    if (!videoPanMoved_) {
+        onVideoClick();
+    }
+    return true;
+}
+
+void MainWindow::hookVideoChildren() {
+    if (video_ == nullptr) {
+        return;
+    }
+    EnumChildWindows(video_, HookVideoChild, reinterpret_cast<LPARAM>(this));
 }
 
 void MainWindow::layout() {
@@ -1486,12 +1918,18 @@ void MainWindow::layout() {
         right = lay_.loop.left - scale(8);
         lay_.speed = {right - speedW, y + scale(6), right, y + scale(6) + small};
         right = lay_.speed.left - scale(8);
+        const int zoomW = scale(56);
+        lay_.zoom = {right - zoomW, y + scale(6), right, y + scale(6) + small};
+        right = lay_.zoom.left - scale(8);
+        const int loupeW = scale(72);
+        lay_.loupe = {right - loupeW, y + scale(6), right, y + scale(6) + small};
+        right = lay_.loupe.left - scale(8);
         lay_.volume = {right - volW, y + scale(10), right, y + scale(10) + small - scale(8)};
         right = lay_.volume.left - scale(6);
         lay_.mute = {right - small, y + scale(6), right, y + scale(6) + small};
     } else {
         lay_.seek = lay_.prev = lay_.play = lay_.next = lay_.time = {};
-        lay_.mute = lay_.volume = lay_.speed = lay_.loop = {};
+        lay_.mute = lay_.volume = lay_.speed = lay_.loop = lay_.zoom = lay_.loupe = {};
     }
     if (list) {
         lay_.listBody = {lay_.playlist.left, lay_.playlist.top + scale(42), lay_.playlist.right - scale(12), lay_.playlist.bottom};
@@ -1614,6 +2052,8 @@ MainWindow::Hot MainWindow::hitTest(POINT point, int* row) const {
     if (PtInRect(&lay_.mute, point)) return Hot::Mute;
     if (PtInRect(&lay_.volume, point)) return Hot::Volume;
     if (PtInRect(&lay_.speed, point)) return Hot::Speed;
+    if (PtInRect(&lay_.zoom, point)) return Hot::Zoom;
+    if (PtInRect(&lay_.loupe, point)) return Hot::Loupe;
     if (PtInRect(&lay_.loop, point)) return Hot::Loop;
     if (PtInRect(&lay_.listBtn, point)) return Hot::List;
     return Hot::None;
@@ -2033,6 +2473,7 @@ void MainWindow::playIndex(int index, bool autoPlay) {
     if (!player_ || playlist_.item(index) == nullptr) {
         return;
     }
+    resetVideoZoom();
     ++remoteToken_;
     stopRemote();
     ensureTags(index);
@@ -2238,7 +2679,9 @@ void MainWindow::showShortcuts() {
                 L"← / →          后退 / 前进 5 秒\n"
                 L"Shift+← / →    后退 / 前进 30 秒\n"
                 L"↑ / ↓          音量\n"
-                L"滚轮            音量（在列表上则滚动列表）\n"
+                L"滚轮            暂停时在画面上放大，否则调节音量\n"
+                L"放大后拖动      查看画面其他位置\n"
+                L"放大镜          只放大光标下的一块，滚轮改倍数\n"
                 L"M               静音\n"
                 L"F 或 Alt+Enter  全屏\n"
                 L"Esc             退出全屏\n"
@@ -2251,6 +2694,7 @@ void MainWindow::showShortcuts() {
                 L"Enter           播放选中项\n"
                 L"Delete          移除选中项\n"
                 L"双击画面        全屏\n"
+                L"视图里的放大    暂停后按 2×、4×、8× 放大\n"
                 L"Ctrl+Q          退出",
                 L"快捷键", MB_OK | MB_ICONINFORMATION);
 }

@@ -38,6 +38,8 @@
         <div class="menu-pop">
           <button type="button" id="toggleList">播放列表</button>
           <button type="button" id="menuFull">全屏</button>
+          <button type="button" id="menuZoom">放大画面</button>
+          <button type="button" id="menuLoupe">放大镜</button>
         </div>
       </details>
       <details class="menu">
@@ -56,6 +58,7 @@
   <main>
     <section id="stage" aria-label="播放画面">
       <video id="player" playsinline preload="metadata"></video>
+      <canvas id="loupe" width="336" height="336" hidden></canvas>
       <div id="overlay">
         <div id="ring" style="--p: 0"></div>
         <p id="overlayTitle">尚未播放</p>
@@ -93,6 +96,8 @@
         </select>
       </label>
       <button type="button" id="loopBtn">循环关</button>
+      <button type="button" id="zoomBtn">放大</button>
+      <button type="button" id="loupeBtn">放大镜</button>
       <button type="button" id="fullBtn">全屏</button>
     </div>
   </footer>

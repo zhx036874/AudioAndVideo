@@ -49,6 +49,8 @@ public:
     void setMuted(bool muted);
     bool setRate(float rate);
     void updateVideoLayout();
+    void setVideoCrop(float left, float top, float right, float bottom);
+    bool nativeVideoSize(int& width, int& height) const;
 
     // 释放 WM_PLAYER_NOTE 的 lParam。
     void pumpNote(void* note);

@@ -1,3 +1,4 @@
+#include "FrameZoom.h"
 #include "Playlist.h"
 #include "RemoteMedia.h"
 #include "Settings.h"
@@ -145,6 +146,36 @@ void TestRemote() {
     CHECK(std::filesystem::file_size(result.path) == std::filesystem::file_size(source));
 }
 
+void TestFrameZoom() {
+    const FrameZoom twice = ZoomAt({}, 2.f, 0.5f, 0.5f);
+    CHECK(std::fabs(twice.zoom - 2.f) < 0.001f);
+    CHECK(std::fabs(twice.left - 0.25f) < 0.001f);
+    CHECK(std::fabs(twice.top - 0.25f) < 0.001f);
+    const FrameZoom origin = ZoomAt({}, 2.f, 0.f, 0.f);
+    CHECK(std::fabs(origin.left) < 0.001f);
+    CHECK(std::fabs(origin.top) < 0.001f);
+    const FrameZoom restored = ZoomAt(twice, 1.f, 0.2f, 0.8f);
+    CHECK(!restored.active());
+    CHECK(std::fabs(restored.left) < 0.001f);
+    const FrameZoom panned = PanBy(twice, -1.f, 1.f);
+    CHECK(std::fabs(panned.left) < 0.001f);
+    CHECK(std::fabs(panned.top - 0.5f) < 0.001f);
+    float nx = 0.f;
+    float ny = 0.f;
+    CHECK(PictureCursor(200.f, 100.f, 100.f, 100.f, 100.f, 50.f, nx, ny));
+    CHECK(std::fabs(nx - 0.5f) < 0.001f);
+    CHECK(std::fabs(ny - 0.5f) < 0.001f);
+    CHECK(!PictureCursor(200.f, 100.f, 100.f, 100.f, 10.f, 50.f, nx, ny));
+    const LensSample lens = LensAt(0.5f, 0.25f, 100.f, 2.f, 200.f, 100.f);
+    CHECK(std::fabs(lens.centerX - 0.5f) < 0.001f);
+    CHECK(std::fabs(lens.centerY - 0.25f) < 0.001f);
+    CHECK(std::fabs(lens.spanX - 0.25f) < 0.001f);
+    CHECK(std::fabs(lens.spanY - 0.5f) < 0.001f);
+    CHECK(std::fabs(NextLoupeZoom(3.f, 1) - 4.f) < 0.001f);
+    CHECK(std::fabs(NextLoupeZoom(6.f, 1) - 6.f) < 0.001f);
+    CHECK(std::fabs(NextLoupeZoom(2.f, -1) - 2.f) < 0.001f);
+}
+
 void TestWav() {
     const auto path = std::filesystem::temp_directory_path() / L"lumina-tone-test.wav";
     CHECK(WriteToneWav(path.wstring(), 1));
@@ -165,6 +196,7 @@ int main() {
     TestPlaylist();
     TestSettings();
     TestRemote();
+    TestFrameZoom();
     TestWav();
     if (gFailures != 0) {
         std::cerr << gFailures << " 项失败\n";

@@ -262,6 +262,7 @@ struct Player::Impl {
     ComPtr<IMFMediaSession> session;
     ComPtr<IMFMediaSource> source;
     ComPtr<IMFVideoDisplayControl> video;
+    MFVideoNormalizedRect crop{0.f, 0.f, 1.f, 1.f};
     ComPtr<IMFSimpleAudioVolume> audio;
     ComPtr<IMFRateControl> rateControl;
 
@@ -434,7 +435,8 @@ struct Player::Impl {
         }
         RECT rc{};
         GetClientRect(videoHwnd, &rc);
-        video->SetVideoPosition(nullptr, &rc);
+        const bool full = crop.left <= 0.001f && crop.top <= 0.001f && crop.right >= 0.999f && crop.bottom >= 0.999f;
+        video->SetVideoPosition(full ? nullptr : &crop, &rc);
         video->RepaintVideo();
     }
 
@@ -592,6 +594,8 @@ struct Player::Impl {
         if (!session || state == PlayerState::Opening || state == PlayerState::Closed || state == PlayerState::Error) {
             return;
         }
+        crop = {0.f, 0.f, 1.f, 1.f};
+        updateVideo();
         if (state == PlayerState::Playing) {
             return;
         }
@@ -623,6 +627,8 @@ struct Player::Impl {
 
     void stopPlayback() {
         pendingSeek = false;
+        crop = {0.f, 0.f, 1.f, 1.f};
+        updateVideo();
         if (session && (state == PlayerState::Playing || state == PlayerState::Paused || state == PlayerState::Ended)) {
             const HRESULT hr = session->Stop();
             if (FAILED(hr)) {
@@ -667,6 +673,7 @@ struct Player::Impl {
         pendingSeek = false;
         hasVideo = false;
         readyHandled = false;
+        crop = {0.f, 0.f, 1.f, 1.f};
         state = PlayerState::Opening;
         notify(false);
 
@@ -850,6 +857,30 @@ bool Player::setRate(float rate) {
 
 void Player::updateVideoLayout() {
     d_->updateVideo();
+}
+
+void Player::setVideoCrop(float left, float top, float right, float bottom) {
+    left = std::clamp(left, 0.f, 1.f);
+    top = std::clamp(top, 0.f, 1.f);
+    right = std::clamp(right, left, 1.f);
+    bottom = std::clamp(bottom, top, 1.f);
+    d_->crop = {left, top, right, bottom};
+    d_->updateVideo();
+}
+
+bool Player::nativeVideoSize(int& width, int& height) const {
+    width = 0;
+    height = 0;
+    if (!d_->video) {
+        return false;
+    }
+    SIZE size{};
+    if (FAILED(d_->video->GetNativeVideoSize(&size, nullptr)) || size.cx <= 0 || size.cy <= 0) {
+        return false;
+    }
+    width = size.cx;
+    height = size.cy;
+    return true;
 }
 
 void Player::pumpNote(void* note) {

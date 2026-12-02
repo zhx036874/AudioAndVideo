@@ -1,7 +1,9 @@
 #pragma once
 
+#include "FrameZoom.h"
 #include "RemoteMedia.h"
 
+#include <QImage>
 #include <QMainWindow>
 #include <QStringList>
 #include <QUrl>
@@ -19,10 +21,13 @@ class QLabel;
 class QListWidget;
 class QMediaPlayer;
 class QPushButton;
+class QTimer;
 class QSlider;
 class QStackedWidget;
 class QVideoWidget;
 class QWidget;
+class PauseZoomView;
+class LoupeGlass;
 class StageView;
 
 class MainWindow : public QMainWindow {
@@ -80,6 +85,14 @@ private:
     void clearPlaylist();
     void revealSelected();
     void toggleFullscreen();
+    bool canPauseZoom() const;
+    void resetPauseZoom();
+    void setPauseZoom(const FrameZoom &view, int attempt = 0);
+    void stepPauseZoom();
+    void toggleLoupe();
+    void setLoupeZoom(float zoom);
+    void updateLoupe();
+    QImage grabPausedFrame() const;
     void setChromeVisible(bool visible);
     void noteActivity();
     void onChromeTick();
@@ -99,6 +112,7 @@ private:
     QMediaPlayer *player_ = nullptr;
     QAudioOutput *audio_ = nullptr;
     QVideoWidget *video_ = nullptr;
+    PauseZoomView *zoomView_ = nullptr;
     StageView *stage_ = nullptr;
     QStackedWidget *stack_ = nullptr;
     QWidget *header_ = nullptr;
@@ -115,6 +129,12 @@ private:
     QPushButton *muteButton_ = nullptr;
     QPushButton *rateButton_ = nullptr;
     QPushButton *loopButton_ = nullptr;
+    QPushButton *zoomButton_ = nullptr;
+    QPushButton *loupeButton_ = nullptr;
+    LoupeGlass *loupe_ = nullptr;
+    QTimer *loupeTimer_ = nullptr;
+    bool loupeOn_ = false;
+    float loupeZoom_ = 3.f;
     QAction *loopOff_ = nullptr;
     QAction *loopOne_ = nullptr;
     QAction *loopAll_ = nullptr;

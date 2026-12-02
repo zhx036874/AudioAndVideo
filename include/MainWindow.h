@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FrameZoom.h"
 #include "Player.h"
 #include "Playlist.h"
 #include "RemoteMedia.h"
@@ -39,6 +40,8 @@ private:
         Volume,
         Speed,
         Loop,
+        Zoom,
+        Loupe,
         List,
         Row,
         Scroll
@@ -63,6 +66,8 @@ private:
         RECT volume{};
         RECT speed{};
         RECT loop{};
+        RECT zoom{};
+        RECT loupe{};
     };
 
     struct UiFonts;
@@ -71,6 +76,8 @@ private:
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK VideoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK VideoChildProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data);
+    static BOOL CALLBACK HookVideoChild(HWND child, LPARAM lp);
 
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp);
     void onCreate();
@@ -119,6 +126,22 @@ private:
     void cycleRepeat();
     void setRepeat(RepeatMode mode);
     void toggleFullscreen();
+    bool canPauseZoom() const;
+    void resetVideoZoom();
+    void applyVideoZoom(const FrameZoom& next);
+    void zoomAtClient(POINT client, int steps);
+    void panVideoPixels(int dx, int dy);
+    void stepVideoZoom();
+    void onVideoWheel(WPARAM wp, LPARAM lp);
+    bool beginVideoPan(HWND hwnd, LPARAM lp);
+    bool moveVideoPan(HWND hwnd, LPARAM lp);
+    bool endVideoPan(HWND hwnd);
+    void hookVideoChildren();
+    void toggleLoupe();
+    void setLoupeZoom(float zoom);
+    void updateLoupe();
+    void hideLoupe();
+    void ensureLoupe();
     void enterFullscreen();
     void exitFullscreen();
     void togglePlaylist();
@@ -146,6 +169,17 @@ private:
 
     bool playlistVisible_ = true;
     bool fullscreen_ = false;
+    FrameZoom frameZoom_{};
+    bool videoPanning_ = false;
+    bool videoPanMoved_ = false;
+    HWND videoPanHwnd_ = nullptr;
+    POINT videoPanLast_{};
+    bool loupeOn_ = false;
+    bool loupeReady_ = false;
+    float loupeZoom_ = 3.f;
+    int loupeSize_ = 0;
+    HWND loupeHost_ = nullptr;
+    HWND loupeMag_ = nullptr;
     bool chrome_ = true;
     RepeatMode repeat_ = RepeatMode::Off;
     float volume_ = 0.8f;

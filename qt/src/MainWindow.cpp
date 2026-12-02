@@ -1,5 +1,7 @@
 #include "MainWindow.h"
 
+#include "FrameZoom.h"
+
 #include <QAction>
 #include <QActionGroup>
 #include <QAudioOutput>
@@ -32,6 +34,7 @@
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPaintEvent>
 #include <QPalette>
 #include <QPen>
@@ -45,10 +48,14 @@
 #include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
+#include <QVideoFrame>
+#include <QVideoSink>
 #include <QVideoWidget>
+#include <QWheelEvent>
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 namespace {
 
@@ -218,6 +225,153 @@ private:
     double progress_ = 0;
 };
 
+class PauseZoomView : public QWidget {
+public:
+    explicit PauseZoomView(QWidget *parent = nullptr) : QWidget(parent) {
+        setMouseTracking(true);
+        setAutoFillBackground(true);
+        QPalette palette = this->palette();
+        palette.setColor(QPalette::Window, QColor("#101218"));
+        setPalette(palette);
+    }
+
+    void setImage(const QImage &image) {
+        image_ = image;
+        update();
+    }
+    const QImage &image() const { return image_; }
+    const FrameZoom &view() const { return view_; }
+    void setView(const FrameZoom &view) {
+        view_ = Normalized(view);
+        setCursor(view_.active() ? Qt::OpenHandCursor : Qt::ArrowCursor);
+        update();
+    }
+
+    std::function<void(const FrameZoom &)> onViewChanged;
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.fillRect(rect(), QColor("#101218"));
+        if (image_.isNull())
+            return;
+        const QRectF source(view_.left * image_.width(), view_.top * image_.height(),
+                            view_.width() * image_.width(), view_.height() * image_.height());
+        const PictureFit fit = FitContain(width(), height(), float(source.width()), float(source.height()));
+        painter.drawImage(QRectF(fit.x, fit.y, fit.w, fit.h), image_, source);
+    }
+
+    void wheelEvent(QWheelEvent *event) override {
+        if (image_.isNull())
+            return;
+        const int steps = event->angleDelta().y() / 120;
+        if (steps == 0)
+            return;
+        float nx = 0.f;
+        float ny = 0.f;
+        const QPointF pos = event->position();
+        if (!PictureCursor(width(), height(), image_.width(), image_.height(), float(pos.x()), float(pos.y()), nx, ny))
+            return;
+        setView(ZoomAt(view_, view_.zoom * std::pow(1.25f, float(steps)), nx, ny));
+        if (onViewChanged)
+            onViewChanged(view_);
+        event->accept();
+    }
+
+    void mousePressEvent(QMouseEvent *event) override {
+        if (event->button() == Qt::LeftButton && view_.active()) {
+            dragging_ = true;
+            dragPos_ = event->position();
+            dragView_ = view_;
+            setCursor(Qt::ClosedHandCursor);
+            event->accept();
+            return;
+        }
+        QWidget::mousePressEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override {
+        if (!dragging_) {
+            QWidget::mouseMoveEvent(event);
+            return;
+        }
+        const PictureFit fit = FitContain(width(), height(), image_.width(), image_.height());
+        if (fit.w <= 1.f || fit.h <= 1.f)
+            return;
+        const QPointF delta = event->position() - dragPos_;
+        setView(PanBy(dragView_, float(-delta.x() / fit.w * dragView_.width()),
+                      float(-delta.y() / fit.h * dragView_.height())));
+        if (onViewChanged)
+            onViewChanged(view_);
+        event->accept();
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event) override {
+        if (dragging_ && event->button() == Qt::LeftButton) {
+            dragging_ = false;
+            setCursor(view_.active() ? Qt::OpenHandCursor : Qt::ArrowCursor);
+            event->accept();
+            return;
+        }
+        QWidget::mouseReleaseEvent(event);
+    }
+
+private:
+    QImage image_;
+    FrameZoom view_{};
+    FrameZoom dragView_{};
+    bool dragging_ = false;
+    QPointF dragPos_;
+};
+
+class LoupeGlass : public QWidget {
+public:
+    explicit LoupeGlass(QWidget *parent = nullptr)
+        : QWidget(parent, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus | Qt::WindowStaysOnTopHint) {
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        setAttribute(Qt::WA_TranslucentBackground);
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setFixedSize(168, 168);
+    }
+
+    void showSample(const QImage &image, const LensSample &sample, const QPoint &globalCenter) {
+        if (!image.isNull())
+            image_ = image;
+        sample_ = sample;
+        move(globalCenter.x() - width() / 2, globalCenter.y() - height() / 2);
+        show();
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const QRectF bounds = QRectF(rect()).adjusted(1.5, 1.5, -1.5, -1.5);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor("#101218"));
+        painter.drawEllipse(bounds);
+        if (!image_.isNull()) {
+            QPainterPath clip;
+            clip.addEllipse(bounds.adjusted(3, 3, -3, -3));
+            painter.setClipPath(clip);
+            const float srcW = sample_.spanX * image_.width();
+            const float srcH = sample_.spanY * image_.height();
+            const float srcX = sample_.centerX * image_.width() - srcW / 2.f;
+            const float srcY = sample_.centerY * image_.height() - srcH / 2.f;
+            painter.drawImage(bounds.adjusted(3, 3, -3, -3), image_, QRectF(srcX, srcY, srcW, srcH));
+            painter.setClipping(false);
+        }
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(QColor("#d7e0ff"), 3));
+        painter.drawEllipse(bounds);
+    }
+
+private:
+    QImage image_;
+    LensSample sample_{};
+};
+
 namespace {
 
 QPushButton *makeButton(const QString &text, QWidget *parent) {
@@ -288,8 +442,20 @@ void MainWindow::buildUi() {
     video_->setPalette(videoPalette);
     video_->setAutoFillBackground(true);
     stage_ = new StageView(stack_);
+    zoomView_ = new PauseZoomView(stack_);
+    zoomView_->onViewChanged = [this](const FrameZoom &view) {
+        if (!view.active()) {
+            resetPauseZoom();
+            setStatus("已恢复原始画面");
+            return;
+        }
+        if (zoomButton_ != nullptr)
+            zoomButton_->setText(QString::number(view.zoom, 'f', 1) + "×");
+        setStatus(QString("已放大 %1× · 拖动查看，播放后恢复").arg(double(view.zoom), 0, 'f', 1));
+    };
     stack_->addWidget(video_);
     stack_->addWidget(stage_);
+    stack_->addWidget(zoomView_);
     stack_->setCurrentWidget(stage_);
 
     listPanel_ = new QWidget(split);
@@ -358,6 +524,10 @@ void MainWindow::buildUi() {
     loopButton_ = makeButton("循环关", controls_);
     buttons->addWidget(rateButton_);
     buttons->addWidget(loopButton_);
+    zoomButton_ = makeButton("放大", controls_);
+    loupeButton_ = makeButton("放大镜", controls_);
+    buttons->addWidget(zoomButton_);
+    buttons->addWidget(loupeButton_);
     buttons->addStretch(1);
     auto *fullButton = makeButton("全屏", controls_);
     buttons->addWidget(fullButton);
@@ -386,9 +556,16 @@ void MainWindow::buildUi() {
             setRepeat(Repeat::Off);
     });
     connect(fullButton, &QPushButton::clicked, this, &MainWindow::toggleFullscreen);
+    connect(zoomButton_, &QPushButton::clicked, this, &MainWindow::stepPauseZoom);
+    connect(loupeButton_, &QPushButton::clicked, this, &MainWindow::toggleLoupe);
+    loupe_ = new LoupeGlass(this);
+    loupe_->hide();
+    loupeTimer_ = new QTimer(this);
+    connect(loupeTimer_, &QTimer::timeout, this, &MainWindow::updateLoupe);
 
     for (QWidget *widget : {static_cast<QWidget *>(stack_), static_cast<QWidget *>(video_),
-                            static_cast<QWidget *>(stage_), static_cast<QWidget *>(list_),
+                            static_cast<QWidget *>(zoomView_), static_cast<QWidget *>(stage_),
+                            static_cast<QWidget *>(list_),
                             listPanel_, header_, controls_, root}) {
         widget->setAcceptDrops(true);
         widget->installEventFilter(this);
@@ -628,6 +805,10 @@ void MainWindow::buildMenus() {
     full->setShortcuts({QKeySequence(Qt::Key_F11), QKeySequence(Qt::Key_F)});
     connect(full, &QAction::triggered, this, &MainWindow::toggleFullscreen);
     addAction(full);
+    auto *zoom = viewMenu->addAction("放大画面");
+    connect(zoom, &QAction::triggered, this, &MainWindow::stepPauseZoom);
+    auto *loupe = viewMenu->addAction("放大镜");
+    connect(loupe, &QAction::triggered, this, &MainWindow::toggleLoupe);
     auto *leave = new QAction(this);
     leave->setShortcut(QKeySequence(Qt::Key_Escape));
     connect(leave, &QAction::triggered, this, [this] {
@@ -656,10 +837,23 @@ void MainWindow::connectPlayer() {
     connect(player_, &QMediaPlayer::durationChanged, this, [this](qint64) { updateClock(); });
     connect(player_, &QMediaPlayer::playbackStateChanged, this, [this](QMediaPlayer::PlaybackState state) {
         refreshTransport();
-        if (state == QMediaPlayer::PlayingState)
+        if (state == QMediaPlayer::PlayingState) {
+            resetPauseZoom();
             setStatus("正在播放");
-        else if (state == QMediaPlayer::PausedState)
-            setStatus("已暂停");
+        } else if (state == QMediaPlayer::StoppedState) {
+            resetPauseZoom();
+        } else if (state == QMediaPlayer::PausedState) {
+            setStatus(player_->hasVideo() ? "已暂停 · 滚轮或「放大」可以放大这一帧" : "已暂停");
+        }
+    });
+    connect(player_, &QMediaPlayer::positionChanged, this, [this](qint64) {
+        if (zoomView_ == nullptr || stack_->currentWidget() != zoomView_)
+            return;
+        if (player_->playbackState() == QMediaPlayer::PlayingState)
+            return;
+        const QImage image = grabPausedFrame();
+        if (!image.isNull())
+            zoomView_->setImage(image);
     });
     connect(player_, &QMediaPlayer::mediaStatusChanged, this, [this](QMediaPlayer::MediaStatus status) {
         if (status == QMediaPlayer::LoadedMedia || status == QMediaPlayer::BufferedMedia) {
@@ -889,6 +1083,7 @@ void MainWindow::markRows() {
 void MainWindow::playIndex(int index) {
     if (index < 0 || index >= items_.size())
         return;
+    resetPauseZoom();
     ++token_;
     remoteToken_ = token_;
     stopRemote();
@@ -918,6 +1113,7 @@ void MainWindow::togglePlay() {
         player_->pause();
         return;
     }
+    resetPauseZoom();
     if (player_->playbackState() == QMediaPlayer::PausedState) {
         player_->play();
         return;
@@ -1090,6 +1286,157 @@ void MainWindow::revealSelected() {
 #endif
 }
 
+bool MainWindow::canPauseZoom() const {
+    if (player_ == nullptr || !player_->hasVideo())
+        return false;
+    if (player_->playbackState() == QMediaPlayer::PausedState)
+        return true;
+    return player_->mediaStatus() == QMediaPlayer::EndOfMedia
+        && player_->playbackState() != QMediaPlayer::PlayingState;
+}
+
+QImage MainWindow::grabPausedFrame() const {
+    QVideoSink *sink = player_ == nullptr ? nullptr : player_->videoSink();
+    if (sink == nullptr)
+        return {};
+    const QVideoFrame frame = sink->videoFrame();
+    if (!frame.isValid())
+        return {};
+    return frame.toImage();
+}
+
+void MainWindow::resetPauseZoom() {
+    if (zoomView_ == nullptr)
+        return;
+    const bool showing = stack_->currentWidget() == zoomView_;
+    zoomView_->setView({});
+    zoomView_->setImage(QImage());
+    if (zoomButton_ != nullptr)
+        zoomButton_->setText("放大");
+    if (!showing)
+        return;
+    stack_->setCurrentWidget(stage_);
+    updatePicture();
+}
+
+void MainWindow::setPauseZoom(const FrameZoom &view, int attempt) {
+    if (!canPauseZoom()) {
+        if (attempt == 0)
+            setStatus("先暂停，再放大这一帧");
+        return;
+    }
+    const FrameZoom next = Normalized(view);
+    if (!next.active()) {
+        resetPauseZoom();
+        setStatus("已恢复原始画面");
+        return;
+    }
+    if (zoomView_->image().isNull()) {
+        const QImage image = grabPausedFrame();
+        if (image.isNull()) {
+            if (attempt < 4) {
+                QTimer::singleShot(40, this, [this, view, attempt] { setPauseZoom(view, attempt + 1); });
+                return;
+            }
+            setStatus("这一帧取不出来，没法放大", true);
+            return;
+        }
+        zoomView_->setImage(image);
+    }
+    zoomView_->setView(next);
+    stack_->setCurrentWidget(zoomView_);
+    if (zoomButton_ != nullptr)
+        zoomButton_->setText(QString::number(next.zoom, 'f', 1) + "×");
+    setStatus(QString("已放大 %1× · 拖动查看，播放后恢复").arg(double(next.zoom), 0, 'f', 1));
+}
+
+void MainWindow::toggleLoupe() {
+    const bool picture = player_ != nullptr && player_->hasVideo();
+    if (!loupeOn_ && !picture) {
+        setStatus("先打开一段视频，再使用放大镜");
+        return;
+    }
+    loupeOn_ = !loupeOn_;
+    if (loupeButton_ != nullptr)
+        loupeButton_->setText(loupeOn_ ? QString::number(loupeZoom_, 'f', 0) + "×镜" : "放大镜");
+    if (!loupeOn_) {
+        if (loupe_ != nullptr)
+            loupe_->hide();
+        if (loupeTimer_ != nullptr)
+            loupeTimer_->stop();
+        setStatus("已关闭放大镜");
+        return;
+    }
+    if (loupeTimer_ != nullptr)
+        loupeTimer_->start(40);
+    setStatus(QString("放大镜 %1×，在画面上移动，滚轮改倍数").arg(loupeZoom_, 0, 'f', 0));
+    updateLoupe();
+}
+
+void MainWindow::setLoupeZoom(float zoom) {
+    loupeZoom_ = NextLoupeZoom(zoom, 0);
+    if (loupeButton_ != nullptr && loupeOn_)
+        loupeButton_->setText(QString::number(loupeZoom_, 'f', 0) + "×镜");
+    setStatus(QString("放大镜 %1×").arg(loupeZoom_, 0, 'f', 0));
+    updateLoupe();
+}
+
+void MainWindow::updateLoupe() {
+    if (!loupeOn_ || loupe_ == nullptr || player_ == nullptr) {
+        if (loupe_ != nullptr)
+            loupe_->hide();
+        return;
+    }
+    QWidget *surface = nullptr;
+    QImage image;
+    FrameZoom view;
+    if (stack_->currentWidget() == zoomView_ && !zoomView_->image().isNull()) {
+        surface = zoomView_;
+        image = zoomView_->image();
+        view = zoomView_->view();
+    } else if (stack_->currentWidget() == video_ && player_->hasVideo()) {
+        surface = video_;
+        image = grabPausedFrame();
+    } else {
+        loupe_->hide();
+        return;
+    }
+    if (image.isNull() || view.width() <= 0.f) {
+        loupe_->hide();
+        return;
+    }
+    const QPoint global = QCursor::pos();
+    const QPointF local = surface->mapFromGlobal(global);
+    float nx = 0.f;
+    float ny = 0.f;
+    if (!PictureCursor(surface->width(), surface->height(), float(image.width()), float(image.height()),
+                       float(local.x()), float(local.y()), nx, ny)) {
+        loupe_->hide();
+        return;
+    }
+    const float fullX = view.left + nx * view.width();
+    const float fullY = view.top + ny * view.height();
+    const PictureFit fit = FitContain(surface->width(), surface->height(), float(image.width()), float(image.height()));
+    const LensSample sample = LensAt(fullX, fullY, float(loupe_->width()), loupeZoom_, fit.w / view.width(), fit.h / view.height());
+    loupe_->showSample(image, sample, global);
+}
+
+void MainWindow::stepPauseZoom() {
+    if (!canPauseZoom()) {
+        setStatus("先暂停，再放大这一帧");
+        return;
+    }
+    const FrameZoom current = stack_->currentWidget() == zoomView_ ? zoomView_->view() : FrameZoom{};
+    float target = 2.f;
+    if (current.zoom >= 7.f)
+        target = 1.f;
+    else if (current.zoom >= 3.5f)
+        target = 8.f;
+    else if (current.zoom >= 1.5f)
+        target = 4.f;
+    setPauseZoom(ZoomAt(current, target, 0.5f, 0.5f));
+}
+
 void MainWindow::toggleFullscreen() {
     if (isFullScreen()) {
         showNormal();
@@ -1164,6 +1511,8 @@ void MainWindow::applyMetadata() {
 }
 
 void MainWindow::updatePicture() {
+    if (zoomView_ != nullptr && stack_->currentWidget() == zoomView_)
+        return;
     bool video = current_ >= 0 && current_ < items_.size() && looksLikeVideo(items_.at(current_).path);
     const QSize resolution = player_->metaData().value(QMediaMetaData::Resolution).toSize();
     if (resolution.width() > 0 && resolution.height() > 0)
@@ -1190,6 +1539,16 @@ void MainWindow::updateClock() {
 }
 
 void MainWindow::showIdle() {
+    resetPauseZoom();
+    if (loupeOn_) {
+        loupeOn_ = false;
+        if (loupe_ != nullptr)
+            loupe_->hide();
+        if (loupeTimer_ != nullptr)
+            loupeTimer_->stop();
+        if (loupeButton_ != nullptr)
+            loupeButton_->setText("放大镜");
+    }
     setWindowTitle("Lumina 播放器");
     titleLabel_->setText("Lumina");
     setStatus("把音视频拖进来，或按 Ctrl+O 打开");
@@ -1240,6 +1599,10 @@ void MainWindow::showShortcuts() {
                              "M    静音\n"
                              "F 或 F11    全屏\n"
                              "Esc    退出全屏\n"
+                             "暂停后滚轮    放大当前画面，滚回去可还原\n"
+                             "放大后拖动    查看画面其他位置\n"
+                             "放大按钮      2×、4×、8× 后回到原始大小\n"
+                             "放大镜        只放大光标下的一块，滚轮改倍数\n"
                              "Ctrl+O    打开\n"
                              "Ctrl+U    打开网址\n"
                              "Ctrl+Shift+O    打开文件夹\n"
@@ -1483,7 +1846,35 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
             return true;
         }
     }
-    if (event->type() == QEvent::MouseButtonDblClick && (watched == video_ || watched == stage_)) {
+    if (loupeOn_ && event->type() == QEvent::Wheel && (watched == video_ || watched == zoomView_)) {
+        const int steps = static_cast<QWheelEvent *>(event)->angleDelta().y() / 120;
+        if (steps != 0)
+            setLoupeZoom(NextLoupeZoom(loupeZoom_, steps > 0 ? 1 : -1));
+        return true;
+    }
+    if (event->type() == QEvent::Wheel && watched == video_ && canPauseZoom()) {
+        auto *wheel = static_cast<QWheelEvent *>(event);
+        const int steps = wheel->angleDelta().y() / 120;
+        if (steps != 0) {
+            QSize resolution = player_->metaData().value(QMediaMetaData::Resolution).toSize();
+            float srcW = resolution.width();
+            float srcH = resolution.height();
+            if (srcW <= 0.f || srcH <= 0.f) {
+                srcW = video_->width();
+                srcH = video_->height();
+            }
+            float nx = 0.f;
+            float ny = 0.f;
+            const QPointF pos = wheel->position();
+            if (PictureCursor(video_->width(), video_->height(), srcW, srcH, float(pos.x()), float(pos.y()), nx, ny)) {
+                const FrameZoom base = stack_->currentWidget() == zoomView_ ? zoomView_->view() : FrameZoom{};
+                setPauseZoom(ZoomAt(base, base.zoom * std::pow(1.25f, float(steps)), nx, ny));
+            }
+        }
+        return true;
+    }
+    if (event->type() == QEvent::MouseButtonDblClick &&
+        (watched == video_ || watched == stage_ || watched == zoomView_)) {
         auto *mouse = static_cast<QMouseEvent *>(event);
         if (mouse->button() == Qt::LeftButton) {
             toggleFullscreen();

@@ -34,7 +34,7 @@ if(WIN32)
     target_include_directories(Lumina PRIVATE include resources)
     target_link_libraries(Lumina PRIVATE lumina_core
         mfplat mf mfuuid evr strmiids
-        gdiplus dwmapi comctl32 comdlg32
+        gdiplus dwmapi comctl32 comdlg32 Magnification
         ole32 oleaut32 uuid user32 gdi32
         propsys shell32 shlwapi
     )

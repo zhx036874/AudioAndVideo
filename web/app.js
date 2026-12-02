@@ -13,6 +13,9 @@ const HELP = [
   "Ctrl+Left / Ctrl+Right    上一项 / 下一项",
   "F 或 F11    全屏",
   "Esc    退出全屏",
+  "暂停后滚轮    放大当前画面",
+  "放大镜        只放大光标下的一块",
+  "放大后拖动    查看画面其他位置",
   "Delete    移除选中项",
   "双击画面也可以全屏。",
 ].join("\n");
@@ -30,6 +33,9 @@ const positionLabel = document.querySelector("#position");
 const durationLabel = document.querySelector("#duration");
 const seek = document.querySelector("#seek");
 const playBtn = document.querySelector("#playBtn");
+const zoomBtn = document.querySelector("#zoomBtn");
+const loupeBtn = document.querySelector("#loupeBtn");
+const loupe = document.querySelector("#loupe");
 const muteBtn = document.querySelector("#muteBtn");
 const volume = document.querySelector("#volume");
 const rate = document.querySelector("#rate");
@@ -49,6 +55,12 @@ let token = 0;
 let listWanted = true;
 let lastMove = Date.now();
 let contextIndex = -1;
+let frameZoom = { zoom: 1, left: 0, top: 0 };
+let frameDrag = null;
+let loupeOn = false;
+let loupeZoom = 3;
+let loupePointer = null;
+let loupeFrame = 0;
 
 function formatTime(seconds) {
   if (!Number.isFinite(seconds) || seconds < 0) return "00:00";
@@ -123,6 +135,198 @@ function resolvePlayable(value) {
 
 function hasPicture() {
   return video.videoWidth > 0 && video.videoHeight > 0;
+}
+
+function clampZoom(zoom) {
+  return Math.min(8, Math.max(1, zoom));
+}
+
+function normalizeZoom(view) {
+  const zoom = clampZoom(view.zoom);
+  if (zoom <= 1.001) return { zoom: 1, left: 0, top: 0 };
+  const span = 1 / zoom;
+  return {
+    zoom,
+    left: Math.min(Math.max(view.left, 0), 1 - span),
+    top: Math.min(Math.max(view.top, 0), 1 - span),
+  };
+}
+
+function zoomAt(view, newZoom, cursorX, cursorY) {
+  const nx = Math.min(1, Math.max(0, cursorX));
+  const ny = Math.min(1, Math.max(0, cursorY));
+  const u = view.left + nx / view.zoom;
+  const v = view.top + ny / view.zoom;
+  const zoom = clampZoom(newZoom);
+  if (zoom <= 1.001) return { zoom: 1, left: 0, top: 0 };
+  const span = 1 / zoom;
+  return normalizeZoom({ zoom, left: u - nx * span, top: v - ny * span });
+}
+
+function panBy(view, du, dv) {
+  if (view.zoom <= 1.001) return { zoom: 1, left: 0, top: 0 };
+  return normalizeZoom({ zoom: view.zoom, left: view.left + du, top: view.top + dv });
+}
+
+function fitContain(boxW, boxH, srcW, srcH) {
+  if (boxW <= 0 || boxH <= 0) return { x: 0, y: 0, w: 1, h: 1 };
+  if (srcW <= 0 || srcH <= 0) return { x: 0, y: 0, w: boxW, h: boxH };
+  const scale = Math.min(boxW / srcW, boxH / srcH);
+  const w = srcW * scale;
+  const h = srcH * scale;
+  return { x: (boxW - w) / 2, y: (boxH - h) / 2, w, h };
+}
+
+function pictureCursor(boxW, boxH, srcW, srcH, px, py) {
+  const fit = fitContain(boxW, boxH, srcW, srcH);
+  if (px < fit.x || py < fit.y || px > fit.x + fit.w || py > fit.y + fit.h) return null;
+  return { nx: (px - fit.x) / fit.w, ny: (py - fit.y) / fit.h };
+}
+
+function canPauseZoom() {
+  return video.paused && hasPicture();
+}
+
+function applyFrameZoom() {
+  const stage = document.querySelector("#stage");
+  if (frameZoom.zoom <= 1.001 || !hasPicture()) {
+    video.style.position = "";
+    video.style.left = "";
+    video.style.top = "";
+    video.style.width = "";
+    video.style.height = "";
+    video.style.objectFit = "";
+    video.style.maxWidth = "";
+    video.style.cursor = "";
+    zoomBtn.textContent = "放大";
+    return;
+  }
+  const fit = fitContain(stage.clientWidth, stage.clientHeight, video.videoWidth, video.videoHeight);
+  const shownW = fit.w * frameZoom.zoom;
+  const shownH = fit.h * frameZoom.zoom;
+  video.style.position = "absolute";
+  video.style.objectFit = "fill";
+  video.style.maxWidth = "none";
+  video.style.width = `${shownW}px`;
+  video.style.height = `${shownH}px`;
+  video.style.left = `${fit.x - frameZoom.left * shownW}px`;
+  video.style.top = `${fit.y - frameZoom.top * shownH}px`;
+  video.style.cursor = "grab";
+  zoomBtn.textContent = `${frameZoom.zoom.toFixed(1)}×`;
+}
+
+function resetFrameZoom() {
+  frameZoom = { zoom: 1, left: 0, top: 0 };
+  frameDrag = null;
+  applyFrameZoom();
+}
+
+function showZoomStatus() {
+  if (frameZoom.zoom <= 1.001) setStatus("已恢复原始画面");
+  else setStatus(`已放大 ${frameZoom.zoom.toFixed(1)}× · 拖动查看，播放后恢复`);
+}
+
+const LOUPE_LEVELS = [2, 3, 4, 6];
+
+function nextLoupeZoom(zoom, steps) {
+  let index = 0;
+  let best = 100;
+  LOUPE_LEVELS.forEach((level, i) => {
+    const distance = Math.abs(level - zoom);
+    if (distance < best) {
+      best = distance;
+      index = i;
+    }
+  });
+  return LOUPE_LEVELS[Math.min(LOUPE_LEVELS.length - 1, Math.max(0, index + steps))];
+}
+
+function loupeLabel() {
+  loupeBtn.textContent = loupeOn ? `${loupeZoom.toFixed(0)}×镜` : "放大镜";
+}
+
+function hideLoupeGlass() {
+  loupe.hidden = true;
+}
+
+function videoPoint(stage, px, py) {
+  const fit = fitContain(stage.clientWidth, stage.clientHeight, video.videoWidth, video.videoHeight);
+  if (px < fit.x || py < fit.y || px > fit.x + fit.w || py > fit.y + fit.h) return null;
+  const nx = (px - fit.x) / fit.w;
+  const ny = (py - fit.y) / fit.h;
+  const zoom = frameZoom.zoom > 1.001 ? frameZoom.zoom : 1;
+  return {
+    x: (frameZoom.left + nx / zoom) * video.videoWidth,
+    y: (frameZoom.top + ny / zoom) * video.videoHeight,
+    displayW: fit.w * zoom,
+    displayH: fit.h * zoom,
+  };
+}
+
+function drawLoupe() {
+  if (!loupeOn || !loupePointer || !hasPicture()) {
+    hideLoupeGlass();
+    return;
+  }
+  const stage = document.querySelector("#stage");
+  const rect = stage.getBoundingClientRect();
+  const point = videoPoint(stage, loupePointer.x - rect.left, loupePointer.y - rect.top);
+  if (!point) {
+    hideLoupeGlass();
+    return;
+  }
+  const lens = 168;
+  const srcW = (lens / loupeZoom) * (video.videoWidth / point.displayW);
+  const srcH = (lens / loupeZoom) * (video.videoHeight / point.displayH);
+  const ctx = loupe.getContext("2d");
+  ctx.clearRect(0, 0, loupe.width, loupe.height);
+  ctx.drawImage(video, point.x - srcW / 2, point.y - srcH / 2, srcW, srcH, 0, 0, loupe.width, loupe.height);
+  loupe.style.left = `${loupePointer.x - lens / 2}px`;
+  loupe.style.top = `${loupePointer.y - lens / 2}px`;
+  loupe.hidden = false;
+}
+
+function requestLoupe() {
+  if (!loupeOn || loupeFrame) return;
+  const tick = () => {
+    loupeFrame = 0;
+    drawLoupe();
+    if (loupeOn) loupeFrame = requestAnimationFrame(tick);
+  };
+  loupeFrame = requestAnimationFrame(tick);
+}
+
+function toggleLoupe() {
+  if (!loupeOn && !hasPicture()) {
+    setStatus("先打开一段视频，再使用放大镜");
+    return;
+  }
+  loupeOn = !loupeOn;
+  loupeLabel();
+  if (!loupeOn) {
+    if (loupeFrame) cancelAnimationFrame(loupeFrame);
+    loupeFrame = 0;
+    loupePointer = null;
+    hideLoupeGlass();
+    setStatus("已关闭放大镜");
+    return;
+  }
+  setStatus(`放大镜 ${loupeZoom.toFixed(0)}×，在画面上移动，滚轮改倍数`);
+  requestLoupe();
+}
+
+function stepZoom() {
+  if (!canPauseZoom()) {
+    setStatus("先暂停，再放大这一帧");
+    return;
+  }
+  let target = 2;
+  if (frameZoom.zoom >= 7) target = 1;
+  else if (frameZoom.zoom >= 3.5) target = 8;
+  else if (frameZoom.zoom >= 1.5) target = 4;
+  frameZoom = zoomAt(frameZoom, target, 0.5, 0.5);
+  applyFrameZoom();
+  showZoomStatus();
 }
 
 function updateStage() {
@@ -230,6 +434,7 @@ function addItem(name, url, revoke) {
 
 function playIndex(index) {
   if (index < 0 || index >= items.length) return;
+  resetFrameZoom();
   token += 1;
   const myToken = token;
   current = index;
@@ -254,6 +459,7 @@ function playIndex(index) {
 }
 
 function startPlayback() {
+  resetFrameZoom();
   wantPlay = true;
   const pending = video.play();
   if (!pending) return;
@@ -296,6 +502,7 @@ function togglePlay() {
 
 function stopPlayback() {
   wantPlay = false;
+  resetFrameZoom();
   video.pause();
   if (Number.isFinite(video.duration)) video.currentTime = 0;
   setStatus(items.length ? "已停止" : "把音视频拖进来，或打开文件、网址");
@@ -680,6 +887,14 @@ function bind() {
     closeMenus();
     toggleFullscreen();
   });
+  document.querySelector("#menuZoom").addEventListener("click", () => {
+    closeMenus();
+    stepZoom();
+  });
+  document.querySelector("#menuLoupe").addEventListener("click", () => {
+    closeMenus();
+    toggleLoupe();
+  });
   document.querySelector("#showHelp").addEventListener("click", () => {
     closeMenus();
     document.querySelector("#helpText").textContent = HELP;
@@ -704,6 +919,8 @@ function bind() {
     saveSettings({ muted: video.muted });
   });
   document.querySelector("#fullBtn").addEventListener("click", toggleFullscreen);
+  zoomBtn.addEventListener("click", stepZoom);
+  loupeBtn.addEventListener("click", toggleLoupe);
   loopBtn.addEventListener("click", cycleRepeat);
   rate.addEventListener("change", () => {
     video.playbackRate = Number(rate.value);
@@ -746,7 +963,59 @@ function bind() {
     }
   });
 
-  document.querySelector("#stage").addEventListener("dblclick", toggleFullscreen);
+  const stage = document.querySelector("#stage");
+  stage.addEventListener("dblclick", toggleFullscreen);
+  stage.addEventListener("pointermove", (event) => {
+    loupePointer = { x: event.clientX, y: event.clientY };
+  });
+  stage.addEventListener("pointerleave", () => {
+    loupePointer = null;
+    hideLoupeGlass();
+  });
+  stage.addEventListener("wheel", (event) => {
+    if (loupeOn && hasPicture()) {
+      event.preventDefault();
+      const steps = event.deltaY < 0 ? 1 : -1;
+      loupeZoom = nextLoupeZoom(loupeZoom, steps);
+      loupeLabel();
+      setStatus(`放大镜 ${loupeZoom.toFixed(0)}×`);
+      return;
+    }
+    if (!canPauseZoom()) return;
+    const rect = stage.getBoundingClientRect();
+    const cursor = pictureCursor(stage.clientWidth, stage.clientHeight, video.videoWidth, video.videoHeight,
+      event.clientX - rect.left, event.clientY - rect.top);
+    if (!cursor) return;
+    event.preventDefault();
+    const steps = event.deltaY < 0 ? 1 : -1;
+    frameZoom = zoomAt(frameZoom, frameZoom.zoom * (1.25 ** steps), cursor.nx, cursor.ny);
+    applyFrameZoom();
+    showZoomStatus();
+  }, { passive: false });
+  stage.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || frameZoom.zoom <= 1.001 || !canPauseZoom()) return;
+    frameDrag = { x: event.clientX, y: event.clientY, view: { ...frameZoom } };
+    stage.setPointerCapture(event.pointerId);
+    video.style.cursor = "grabbing";
+  });
+  stage.addEventListener("pointermove", (event) => {
+    if (!frameDrag) return;
+    const fit = fitContain(stage.clientWidth, stage.clientHeight, video.videoWidth, video.videoHeight);
+    if (fit.w <= 1 || fit.h <= 1) return;
+    frameZoom = panBy(frameDrag.view,
+      -(event.clientX - frameDrag.x) / fit.w / frameDrag.view.zoom,
+      -(event.clientY - frameDrag.y) / fit.h / frameDrag.view.zoom);
+    applyFrameZoom();
+    video.style.cursor = "grabbing";
+  });
+  const endFrameDrag = () => {
+    if (!frameDrag) return;
+    frameDrag = null;
+    applyFrameZoom();
+  };
+  stage.addEventListener("pointerup", endFrameDrag);
+  stage.addEventListener("pointercancel", endFrameDrag);
+  window.addEventListener("resize", applyFrameZoom);
   window.addEventListener("pointermove", noteActivity);
   window.addEventListener("keydown", onKey);
   window.addEventListener("click", (event) => {
@@ -758,6 +1027,7 @@ function bind() {
   document.addEventListener("fullscreenchange", () => {
     noteActivity();
     onChromeTick();
+    applyFrameZoom();
   });
   window.setInterval(onChromeTick, 200);
 
@@ -766,6 +1036,7 @@ function bind() {
   video.addEventListener("timeupdate", updateClock);
   video.addEventListener("playing", () => {
     wantPlay = false;
+    resetFrameZoom();
     setStatus("正在播放");
     updateTransport();
     updateStage();
@@ -774,7 +1045,7 @@ function bind() {
     updateTransport();
     updateStage();
     if (!video.getAttribute("src") || wantPlay || video.ended) return;
-    setStatus("已暂停");
+    setStatus(hasPicture() ? "已暂停 · 滚轮或「放大」可以放大这一帧" : "已暂停");
   });
   video.addEventListener("ended", onEnded);
   video.addEventListener("error", () => {
