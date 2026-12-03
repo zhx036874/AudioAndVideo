@@ -36,6 +36,8 @@ const playBtn = document.querySelector("#playBtn");
 const zoomBtn = document.querySelector("#zoomBtn");
 const loupeBtn = document.querySelector("#loupeBtn");
 const loupe = document.querySelector("#loupe");
+const subs = document.querySelector("#subs");
+const subInput = document.querySelector("#subInput");
 const muteBtn = document.querySelector("#muteBtn");
 const volume = document.querySelector("#volume");
 const rate = document.querySelector("#rate");
@@ -61,6 +63,127 @@ let loupeOn = false;
 let loupeZoom = 3;
 let loupePointer = null;
 let loupeFrame = 0;
+let cues = [];
+let subsOn = true;
+
+function parseClock(token) {
+  const clean = token.trim().split(/\s+/)[0].replace(",", ".");
+  const parts = clean.split(":");
+  if (parts.length < 2 || parts.length > 3) return null;
+  const secondsPart = parts[parts.length - 1].split(".");
+  const minutes = Number(parts[parts.length - 2]);
+  const hours = parts.length === 3 ? Number(parts[0]) : 0;
+  const whole = Number(secondsPart[0]);
+  const frac = secondsPart[1] || "";
+  let fraction = Number(frac.slice(0, 3) || "0");
+  if (frac.length === 1) fraction *= 100;
+  else if (frac.length === 2) fraction *= 10;
+  if (![hours, minutes, whole, fraction].every(Number.isFinite)) return null;
+  return ((hours * 60 + minutes) * 60 + whole) * 1000 + fraction;
+}
+
+function stripCue(text) {
+  return text.replace(/[{<][^}>]*[}>]/g, "").replace(/\\[Nn]/g, "\n").replace(/\\h/g, " ").trim();
+}
+
+function parseSubtitles(text) {
+  const found = [];
+  const source = text.replace(/^\uFEFF/, "");
+  const lines = source.split(/\r?\n/);
+  if (source.includes("-->") || source.trim().startsWith("WEBVTT")) {
+    for (let i = 0; i < lines.length; i += 1) {
+      const arrow = lines[i].indexOf("-->");
+      if (arrow < 0) continue;
+      const start = parseClock(lines[i].slice(0, arrow));
+      const end = parseClock(lines[i].slice(arrow + 3));
+      if (start == null || end == null || end <= start) continue;
+      const body = [];
+      i += 1;
+      while (i < lines.length && lines[i].trim()) {
+        body.push(lines[i]);
+        i += 1;
+      }
+      const cue = stripCue(body.join("\n"));
+      if (cue) found.push({ start, end, text: cue });
+    }
+  } else {
+    lines.forEach((raw) => {
+      const line = raw.trim();
+      if (!/^dialogue:/i.test(line)) return;
+      const fields = [];
+      let fieldStart = 9;
+      let commas = 0;
+      for (let i = 9; i < line.length && commas < 9; i += 1) {
+        if (line[i] === ",") {
+          fields.push(line.slice(fieldStart, i));
+          fieldStart = i + 1;
+          commas += 1;
+        }
+      }
+      if (commas < 9 || fields.length < 3) return;
+      const start = parseClock(fields[1]);
+      const end = parseClock(fields[2]);
+      const cue = stripCue(line.slice(fieldStart));
+      if (start == null || end == null || end <= start || !cue) return;
+      found.push({ start, end, text: cue });
+    });
+  }
+  found.sort((a, b) => a.start - b.start);
+  return found;
+}
+
+function cueAt(ms) {
+  let low = 0;
+  let high = cues.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (cues[mid].start <= ms) low = mid + 1;
+    else high = mid;
+  }
+  if (low === 0) return "";
+  const cue = cues[low - 1];
+  return cue.start <= ms && ms < cue.end ? cue.text : "";
+}
+
+function applyNativeSubs() {
+  const tracks = video.textTracks;
+  if (!tracks) return;
+  const useNative = subsOn && cues.length === 0;
+  for (let i = 0; i < tracks.length; i += 1) tracks[i].mode = useNative ? "showing" : "disabled";
+}
+
+function updateSubs() {
+  const text = subsOn ? cueAt((video.currentTime || 0) * 1000) : "";
+  subs.hidden = !text;
+  subs.textContent = text;
+  applyNativeSubs();
+}
+
+function clearSubs() {
+  cues = [];
+  updateSubs();
+}
+
+async function trySidecar(url, myToken) {
+  if (!/^https?:/i.test(url)) return;
+  const bare = url.split(/[?#]/)[0];
+  const stem = bare.replace(/\.[^./]+$/, "");
+  if (stem === bare) return;
+  for (const ext of [".srt", ".vtt", ".ass", ".ssa"]) {
+    try {
+      const response = await fetch(stem + ext);
+      if (!response.ok) continue;
+      const parsed = parseSubtitles(await response.text());
+      if (!parsed.length || myToken !== token) continue;
+      cues = parsed;
+      setStatus(`已加载 ${cues.length} 条字幕`);
+      updateSubs();
+      return;
+    } catch (error) {
+      /* 下一个后缀 */
+    }
+  }
+}
 
 function formatTime(seconds) {
   if (!Number.isFinite(seconds) || seconds < 0) return "00:00";
@@ -357,6 +480,7 @@ function updateClock() {
   if (current >= 0 && Number.isFinite(duration) && duration > 0) items[current].duration = duration;
   updateStage();
   if (current >= 0) paintRow(current);
+  updateSubs();
 }
 
 function updateTransport() {
@@ -443,7 +567,9 @@ function playIndex(index) {
   wantPlay = true;
   setHeading(item.name);
   setStatus("正在打开…");
+  clearSubs();
   video.src = item.url;
+  trySidecar(item.url, myToken);
   video.playbackRate = Number(rate.value);
   renderList();
   const pending = video.play();
@@ -895,6 +1021,36 @@ function bind() {
     closeMenus();
     toggleLoupe();
   });
+  document.querySelector("#menuSub").addEventListener("click", () => {
+    closeMenus();
+    subInput.click();
+  });
+  document.querySelector("#menuSubOff").addEventListener("click", () => {
+    closeMenus();
+    subsOn = !subsOn;
+    document.querySelector("#menuSubOff").textContent = subsOn ? "关闭字幕" : "显示字幕";
+    updateSubs();
+    setStatus(subsOn ? "字幕已显示" : "字幕已关闭");
+  });
+  subInput.addEventListener("change", () => {
+    const file = subInput.files && subInput.files[0];
+    subInput.value = "";
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const parsed = parseSubtitles(String(reader.result || ""));
+      if (!parsed.length) {
+        setStatus("这份字幕里没有可用的时间轴", true);
+        return;
+      }
+      cues = parsed;
+      subsOn = true;
+      document.querySelector("#menuSubOff").textContent = "关闭字幕";
+      setStatus(`已加载 ${cues.length} 条字幕`);
+      updateSubs();
+    };
+    reader.readAsText(file);
+  });
   document.querySelector("#showHelp").addEventListener("click", () => {
     closeMenus();
     document.querySelector("#helpText").textContent = HELP;
@@ -1031,7 +1187,11 @@ function bind() {
   });
   window.setInterval(onChromeTick, 200);
 
-  video.addEventListener("loadedmetadata", updateClock);
+  if (video.textTracks) video.textTracks.addEventListener("addtrack", applyNativeSubs);
+  video.addEventListener("loadedmetadata", () => {
+    updateClock();
+    applyNativeSubs();
+  });
   video.addEventListener("durationchange", updateClock);
   video.addEventListener("timeupdate", updateClock);
   video.addEventListener("playing", () => {

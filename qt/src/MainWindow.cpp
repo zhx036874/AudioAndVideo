@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 
 #include "FrameZoom.h"
+#include "Subtitles.h"
 
 #include <QAction>
 #include <QActionGroup>
@@ -21,6 +22,8 @@
 #include <QVBoxLayout>
 #include <QFileInfo>
 #include <QFont>
+#include <QFontMetrics>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -39,6 +42,7 @@
 #include <QPalette>
 #include <QPen>
 #include <QProcess>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSettings>
 #include <QSignalBlocker>
@@ -165,7 +169,21 @@ QString appStyle() {
         "QMenuBar::item:selected { background:#2c3550; }"
         "QMenu { background:#1c2030; color:#e7ebf3; border:1px solid #343a4a; }"
         "QMenu::item:selected { background:#3a4670; }"
+        "QWidget#download { background:#171a22; border-top:1px solid #2c3142; }"
+        "QLabel#downloadState { color:#9eb6ff; font-weight:600; }"
+        "QProgressBar { background:#2c3140; border:none; border-radius:3px; }"
+        "QProgressBar::chunk { background:#7c9cff; border-radius:3px; }"
         "QSplitter::handle { background:#232838; }");
+}
+
+QString DownloadAmount(qint64 bytes) {
+    if (bytes < 0)
+        bytes = 0;
+    if (bytes < 1024)
+        return QString::number(bytes) + " B";
+    if (bytes < 1024 * 1024)
+        return QString::number(bytes / 1024) + " KB";
+    return QString::number(bytes / 1048576.0, 'f', 1) + " MB";
 }
 
 }  // namespace
@@ -401,6 +419,66 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     timer->start(200);
 }
 
+class SubtitleBanner : public QWidget {
+public:
+    explicit SubtitleBanner(QWidget *parent)
+        : QWidget(parent, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus | Qt::WindowStaysOnTopHint) {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setAttribute(Qt::WA_TranslucentBackground);
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        setAttribute(Qt::WA_NoSystemBackground);
+        hide();
+    }
+
+    void showOver(const QString &text, const QRect &video) {
+        if (text.isEmpty() || video.width() < 40 || video.height() < 40) {
+            text_.clear();
+            placed_ = {};
+            hide();
+            return;
+        }
+        const bool textChanged = text != text_;
+        text_ = text;
+        const bool moved = !placed_.isValid() || qAbs(video.x() - placed_.x()) > 1 || qAbs(video.y() - placed_.y()) > 1
+                           || qAbs(video.width() - placed_.width()) > 1 || qAbs(video.height() - placed_.height()) > 1;
+        if (moved || !isVisible()) {
+            placed_ = video;
+            setGeometry(video);
+            show();
+            raise();
+        }
+        if (textChanged || moved)
+            update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        if (text_.isEmpty())
+            return;
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        QFont font = painter.font();
+        font.setPixelSize(22);
+        font.setWeight(QFont::DemiBold);
+        painter.setFont(font);
+        const QRect bounds = rect().adjusted(16, 0, -16, -18);
+        const int flags = Qt::AlignHCenter | Qt::AlignBottom | Qt::TextWordWrap;
+        painter.setPen(QColor(0, 0, 0, 220));
+        for (int dx = -2; dx <= 2; dx += 2) {
+            for (int dy = -2; dy <= 2; dy += 2) {
+                if (dx != 0 || dy != 0)
+                    painter.drawText(bounds.translated(dx, dy), flags, text_);
+            }
+        }
+        painter.setPen(Qt::white);
+        painter.drawText(bounds, flags, text_);
+    }
+
+private:
+    QString text_;
+    QRect placed_;
+};
+
 void MainWindow::buildUi() {
     setStyleSheet(appStyle());
     setWindowTitle("Lumina 播放器");
@@ -457,6 +535,7 @@ void MainWindow::buildUi() {
     stack_->addWidget(stage_);
     stack_->addWidget(zoomView_);
     stack_->setCurrentWidget(stage_);
+    subtitleBanner_ = new SubtitleBanner(this);
 
     listPanel_ = new QWidget(split);
     listPanel_->setObjectName("panel");
@@ -479,6 +558,31 @@ void MainWindow::buildUi() {
     split->setStretchFactor(0, 1);
     split->setSizes({820, 320});
     layout->addWidget(split, 1);
+
+    downloadBar_ = new QWidget(root);
+    downloadBar_->setObjectName("download");
+    auto *downloadLayout = new QVBoxLayout(downloadBar_);
+    downloadLayout->setContentsMargins(16, 8, 16, 8);
+    downloadLayout->setSpacing(4);
+    auto *downloadRow = new QHBoxLayout();
+    downloadTitle_ = new QLabel("FTP 下载", downloadBar_);
+    downloadTitle_->setObjectName("title");
+    downloadState_ = new QLabel("正在连接…", downloadBar_);
+    downloadState_->setObjectName("downloadState");
+    downloadRow->addWidget(downloadTitle_, 1);
+    downloadRow->addWidget(downloadState_);
+    downloadDetail_ = new QLabel("正在连接服务器", downloadBar_);
+    downloadDetail_->setObjectName("status");
+    downloadProgress_ = new QProgressBar(downloadBar_);
+    downloadProgress_->setRange(0, 1000);
+    downloadProgress_->setValue(0);
+    downloadProgress_->setTextVisible(false);
+    downloadProgress_->setFixedHeight(6);
+    downloadLayout->addLayout(downloadRow);
+    downloadLayout->addWidget(downloadDetail_);
+    downloadLayout->addWidget(downloadProgress_);
+    downloadBar_->hide();
+    layout->addWidget(downloadBar_);
 
     controls_ = new QWidget(root);
     controls_->setObjectName("controls");
@@ -570,6 +674,8 @@ void MainWindow::buildUi() {
         widget->setAcceptDrops(true);
         widget->installEventFilter(this);
     }
+    installEventFilter(this);
+    connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState) { placeSubtitle(); });
 
     connect(list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
         playIndex(list_->row(item));
@@ -809,6 +915,22 @@ void MainWindow::buildMenus() {
     connect(zoom, &QAction::triggered, this, &MainWindow::stepPauseZoom);
     auto *loupe = viewMenu->addAction("放大镜");
     connect(loupe, &QAction::triggered, this, &MainWindow::toggleLoupe);
+    viewMenu->addSeparator();
+    auto *loadSubtitle = viewMenu->addAction("加载字幕…");
+    connect(loadSubtitle, &QAction::triggered, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(this, "加载字幕", QString(),
+                                                          "字幕 (*.srt *.vtt *.ass *.ssa);;所有文件 (*.*)");
+        if (!path.isEmpty())
+            loadSubtitleFile(path, true);
+    });
+    subtitleAction_ = viewMenu->addAction("显示字幕");
+    subtitleAction_->setCheckable(true);
+    subtitleAction_->setChecked(true);
+    connect(subtitleAction_, &QAction::toggled, this, [this](bool on) {
+        subtitlesOn_ = on;
+        placeSubtitle();
+        setStatus(on ? "字幕已显示" : "字幕已关闭");
+    });
     auto *leave = new QAction(this);
     leave->setShortcut(QKeySequence(Qt::Key_Escape));
     connect(leave, &QAction::triggered, this, [this] {
@@ -1098,11 +1220,19 @@ void MainWindow::playIndex(int index) {
     updatePicture();
     markRows();
     list_->setCurrentRow(index);
+    for (int i = 0; i < items_.size(); ++i) {
+        if (items_.at(i).downloadGot >= 0)
+            clearDownload(i);
+    }
+    hideDownloadBar();
+    clearSubtitles();
     if (IsFtpAddress(item.path.toStdWString())) {
         setStatus("正在从 FTP 下载…");
         startFtp(index);
         return;
     }
+    if (!IsRemoteAddress(item.path.toStdWString()))
+        attachSidecar(item.path);
     player_->setSource(sourceFor(item.path));
     player_->setPlaybackRate(currentRate());
     player_->play();
@@ -1536,9 +1666,51 @@ void MainWindow::updateClock() {
         if (QListWidgetItem *row = list_->item(current_))
             row->setText(rowText(items_[current_]));
     }
+    placeSubtitle();
+}
+
+void MainWindow::clearSubtitles() {
+    subtitles_ = {};
+    if (subtitleBanner_ != nullptr)
+        static_cast<SubtitleBanner *>(subtitleBanner_)->showOver(QString(), QRect());
+}
+
+void MainWindow::loadSubtitleFile(const QString &path, bool announce) {
+    SubtitleFile file;
+    std::wstring error;
+    if (!LoadSubtitles(path.toStdWString(), &file, &error)) {
+        setStatus(QString::fromStdWString(error.empty() ? L"无法读取字幕" : error), true);
+        return;
+    }
+    subtitles_ = std::move(file);
+    subtitlesOn_ = true;
+    if (subtitleAction_ != nullptr && !subtitleAction_->isChecked()) {
+        QSignalBlocker block(subtitleAction_);
+        subtitleAction_->setChecked(true);
+    }
+    placeSubtitle();
+    if (announce)
+        setStatus(QString("已加载 %1 条字幕").arg(subtitles_.cues.size()));
+}
+
+void MainWindow::attachSidecar(const QString &mediaPath) {
+    const std::wstring path = FindSidecarSubtitle(mediaPath.toStdWString());
+    if (!path.empty())
+        loadSubtitleFile(QString::fromStdWString(path), true);
+}
+
+void MainWindow::placeSubtitle() {
+    auto *banner = static_cast<SubtitleBanner *>(subtitleBanner_);
+    if (banner == nullptr || stack_ == nullptr)
+        return;
+    const bool show = subtitlesOn_ && !subtitles_.cues.empty() && player_ != nullptr && stack_->isVisible()
+                      && !isMinimized() && QGuiApplication::applicationState() == Qt::ApplicationActive;
+    const QString text = show ? QString::fromStdWString(subtitles_.textAt(player_->position())) : QString();
+    banner->showOver(text, QRect(stack_->mapToGlobal(QPoint(0, 0)), stack_->size()));
 }
 
 void MainWindow::showIdle() {
+    clearSubtitles();
     resetPauseZoom();
     if (loupeOn_) {
         loupeOn_ = false;
@@ -1624,8 +1796,18 @@ QString MainWindow::displayName(const Item &item) const {
 
 QString MainWindow::rowText(const Item &item) const {
     QString text = displayName(item);
-    if (item.durationMs > 0)
+    if (item.downloadGot >= 0) {
+        if (item.downloadTotal > 0) {
+            qint64 percent = item.downloadGot * 100 / item.downloadTotal;
+            if (percent > 100)
+                percent = 100;
+            text += QString("    %1%").arg(percent);
+        } else {
+            text += QString("    %1 KB").arg(item.downloadGot / 1024);
+        }
+    } else if (item.durationMs > 0) {
         text += "    " + formatMs(item.durationMs);
+    }
     return text;
 }
 
@@ -1709,14 +1891,15 @@ void MainWindow::promptRemote() {
     dialog.setWindowTitle("打开网址");
     dialog.setMinimumWidth(520);
     auto *layout = new QVBoxLayout(&dialog);
-    auto *hint = new QLabel("http、https、rtsp 直接播放。ftp 先下载到临时目录再播放。最近 12 条地址会留在这里。", &dialog);
+    auto *hint = new QLabel("http、https、rtsp 直接播放。ftp 先下载到临时目录再播放。最近 12 条地址会留在这里。示例不会写进输入框。", &dialog);
     hint->setWordWrap(true);
     auto *edit = new QComboBox(&dialog);
     edit->setEditable(true);
     edit->setInsertPolicy(QComboBox::NoInsert);
+    edit->setCompleter(nullptr);
     edit->addItems(urlHistory());
     edit->setCurrentText(edit->count() > 0 ? edit->itemText(0) : QString());
-    edit->lineEdit()->setPlaceholderText("https://example.com/video.mp4");
+    edit->lineEdit()->setPlaceholderText("粘贴完整地址");
     auto *buttons = new QHBoxLayout;
     auto *play = new QPushButton("打开并播放", &dialog);
     auto *add = new QPushButton("加入列表", &dialog);
@@ -1739,7 +1922,11 @@ void MainWindow::promptRemote() {
 }
 
 void MainWindow::openRemote(const QString &text, bool replace) {
-    const RemoteAddress remote = ParseRemote(text.toStdWString());
+    QString cleaned = text.trimmed();
+    const QString sampleHead = QStringLiteral("https://example.com/video.");
+    if (cleaned.startsWith(sampleHead) && cleaned.endsWith(QStringLiteral("mp4")))
+        cleaned = cleaned.mid(sampleHead.size(), cleaned.size() - sampleHead.size() - 3).trimmed();
+    const RemoteAddress remote = ParseRemote(cleaned.toStdWString());
     if (remote.kind == RemoteKind::None) {
         setStatus("只支持 http、https、rtsp 和 ftp 地址", true);
         return;
@@ -1775,6 +1962,83 @@ void MainWindow::stopRemote() {
         remoteThread_.join();
 }
 
+void MainWindow::noteDownload(int index, qint64 got, qint64 total) {
+    if (index < 0 || index >= items_.size())
+        return;
+    items_[index].downloadGot = got;
+    items_[index].downloadTotal = total;
+    if (QListWidgetItem *row = list_->item(index))
+        row->setText(rowText(items_.at(index)));
+}
+
+void MainWindow::clearDownload(int index) {
+    if (index < 0 || index >= items_.size() || items_.at(index).downloadGot < 0)
+        return;
+    items_[index].downloadGot = -1;
+    items_[index].downloadTotal = -1;
+    if (QListWidgetItem *row = list_->item(index))
+        row->setText(rowText(items_.at(index)));
+}
+
+void MainWindow::showDownloadBar(const QString &name) {
+    ++downloadSerial_;
+    downloadTitle_->setText(name.isEmpty() ? "FTP 下载" : name);
+    downloadState_->setText("正在连接…");
+    downloadState_->setStyleSheet("color:#9eb6ff;");
+    downloadDetail_->setText("正在连接服务器");
+    downloadDetail_->setStyleSheet("color:#9aa3b5;");
+    downloadProgress_->setValue(0);
+    downloadBar_->show();
+}
+
+void MainWindow::updateDownloadBar(qint64 got, qint64 total) {
+    if (downloadBar_ == nullptr || !downloadBar_->isVisible())
+        showDownloadBar(downloadTitle_->text());
+    QString detail;
+    if (total > 0) {
+        int percent = static_cast<int>(got * 100 / total);
+        if (percent > 100)
+            percent = 100;
+        downloadState_->setText(QString("%1%").arg(percent));
+        downloadProgress_->setValue(percent * 10);
+        detail = DownloadAmount(got) + " / " + DownloadAmount(total);
+    } else {
+        downloadState_->setText("下载中");
+        downloadProgress_->setValue(0);
+        detail = "已下载 " + DownloadAmount(got);
+    }
+    downloadState_->setStyleSheet("color:#9eb6ff;");
+    downloadDetail_->setText(detail);
+    downloadDetail_->setStyleSheet("color:#9aa3b5;");
+}
+
+void MainWindow::finishDownloadBar(bool ok, const QString &message) {
+    const int serial = ++downloadSerial_;
+    downloadBar_->show();
+    if (ok) {
+        downloadState_->setText("下载成功");
+        downloadState_->setStyleSheet("color:#8ee0a8;");
+        downloadDetail_->setText(message.isEmpty() ? "文件已保存，正在打开" : message);
+        downloadDetail_->setStyleSheet("color:#9aa3b5;");
+        downloadProgress_->setValue(1000);
+    } else {
+        downloadState_->setText("下载失败");
+        downloadState_->setStyleSheet("color:#ff8d8d;");
+        downloadDetail_->setText(message.isEmpty() ? "FTP 下载失败" : message);
+        downloadDetail_->setStyleSheet("color:#ff8d8d;");
+    }
+    QTimer::singleShot(ok ? 5000 : 8000, this, [this, serial] {
+        if (serial == downloadSerial_)
+            downloadBar_->hide();
+    });
+}
+
+void MainWindow::hideDownloadBar() {
+    ++downloadSerial_;
+    if (downloadBar_ != nullptr)
+        downloadBar_->hide();
+}
+
 void MainWindow::startFtp(int index) {
     if (index < 0 || index >= items_.size())
         return;
@@ -1782,15 +2046,19 @@ void MainWindow::startFtp(int index) {
     const auto alive = remoteAlive_;
     const RemoteAddress address = ParseRemote(items_.at(index).path.toStdWString());
     remoteCancel_.reset();
+    noteDownload(index, 0, -1);
+    showDownloadBar(items_.at(index).title);
     remoteThread_ = std::thread([this, alive, token, index, address] {
         FtpRequest request;
         request.address = address;
         request.destination = RemoteCachePath(address);
         request.cancel = &remoteCancel_;
-        request.progress = [this, alive, token](std::int64_t got, std::int64_t total) {
-            QMetaObject::invokeMethod(this, [this, alive, token, got, total] {
+        request.progress = [this, alive, token, index](std::int64_t got, std::int64_t total) {
+            QMetaObject::invokeMethod(this, [this, alive, token, index, got, total] {
                 if (!alive->load() || token != remoteToken_)
                     return;
+                noteDownload(index, got, total);
+                updateDownloadBar(got, total);
                 QString text = QString("正在下载 %1 KB").arg(got / 1024);
                 if (total > 0)
                     text += QString(" / %1 KB").arg(total / 1024);
@@ -1803,15 +2071,25 @@ void MainWindow::startFtp(int index) {
         const bool ok = result.ok;
         const bool canceled = result.canceled;
         QMetaObject::invokeMethod(this, [this, alive, token, index, ok, canceled, local, error] {
-            if (!alive->load() || token != remoteToken_ || canceled)
+            if (!alive->load() || token != remoteToken_)
                 return;
-            if (!ok) {
-                setStatus(error.isEmpty() ? "FTP 下载失败" : error, true);
+            clearDownload(index);
+            if (canceled) {
+                hideDownloadBar();
                 return;
             }
-            if (index != current_ || index >= items_.size())
+            if (!ok) {
+                const QString message = error.isEmpty() ? "FTP 下载失败" : error;
+                finishDownloadBar(false, message);
+                setStatus(message, true);
                 return;
-            setStatus("正在打开…");
+            }
+            finishDownloadBar(true, "文件已保存，正在打开");
+            if (index != current_ || index >= items_.size()) {
+                setStatus("下载成功");
+                return;
+            }
+            setStatus("下载成功，正在打开…");
             player_->setSource(QUrl::fromLocalFile(local));
             player_->setPlaybackRate(currentRate());
             player_->play();
@@ -1826,6 +2104,10 @@ QUrl MainWindow::sourceFor(const QString &path) const {
 }
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
+    if ((watched == stack_ && event->type() == QEvent::Resize)
+        || (watched == this && (event->type() == QEvent::Move || event->type() == QEvent::Resize
+                                || event->type() == QEvent::WindowStateChange)))
+        placeSubtitle();
     if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove) {
         auto *drag = static_cast<QDropEvent *>(event);
         if (drag->mimeData()->hasUrls()) {

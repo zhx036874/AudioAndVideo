@@ -1,4 +1,5 @@
 #include "FrameZoom.h"
+#include "Subtitles.h"
 #include "Playlist.h"
 #include "RemoteMedia.h"
 #include "Settings.h"
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 
 namespace {
@@ -115,6 +117,18 @@ void TestRemote() {
     CHECK(anon.user == "anonymous");
     CHECK(anon.port == 21);
     CHECK(anon.path == "/tone.wav");
+    const FtpResume cached = PlanFtpResume(100, 100, true, 0, false);
+    CHECK(cached.useExisting);
+    const FtpResume partial = PlanFtpResume(100, 0, false, 40, true);
+    CHECK(partial.offset == 40);
+    CHECK(!partial.useExisting);
+    const FtpResume finishedPart = PlanFtpResume(100, 0, false, 100, true);
+    CHECK(finishedPart.renamePart);
+    const FtpResume oversized = PlanFtpResume(100, 0, false, 150, true);
+    CHECK(oversized.offset == 0);
+    CHECK(!oversized.renamePart);
+    const FtpResume unknown = PlanFtpResume(-1, 0, false, 40, true);
+    CHECK(unknown.offset == 40);
     CHECK(ParseRemote(L"C:\\a.mp3").kind == RemoteKind::None);
     CHECK(ParseRemote(L"ftps://host/a.mp3").kind == RemoteKind::None);
     CHECK(ParseRemote(L"rtsp://cam.local/live").kind == RemoteKind::Stream);
@@ -140,10 +154,34 @@ void TestRemote() {
     FtpRequest request;
     request.address = live;
     request.destination = RemoteCachePath(live);
+    const auto partFile = std::filesystem::path(request.destination.wstring() + L".part");
     std::filesystem::remove(request.destination);
+    std::filesystem::remove(partFile);
     const FtpResult result = DownloadFtp(request);
     CHECK(result.ok);
     CHECK(std::filesystem::file_size(result.path) == std::filesystem::file_size(source));
+
+    std::filesystem::remove(request.destination);
+    {
+        std::ifstream input(source, std::ios::binary);
+        std::ofstream output(partFile, std::ios::binary);
+        char buffer[128];
+        input.read(buffer, sizeof(buffer));
+        output.write(buffer, input.gcount());
+    }
+    std::int64_t resumedFrom = 0;
+    request.progress = [&](std::int64_t got, std::int64_t) {
+        if (resumedFrom == 0) {
+            resumedFrom = got;
+        }
+    };
+    const FtpResult resumed = DownloadFtp(request);
+    CHECK(resumed.ok);
+    CHECK(resumedFrom == 128);
+    CHECK(std::filesystem::file_size(resumed.path) == std::filesystem::file_size(source));
+    std::ifstream original(source, std::ios::binary);
+    std::ifstream fetched(resumed.path, std::ios::binary);
+    CHECK(std::equal(std::istreambuf_iterator<char>(original), std::istreambuf_iterator<char>(), std::istreambuf_iterator<char>(fetched), std::istreambuf_iterator<char>()));
 }
 
 void TestFrameZoom() {
@@ -176,6 +214,19 @@ void TestFrameZoom() {
     CHECK(std::fabs(NextLoupeZoom(2.f, -1) - 2.f) < 0.001f);
 }
 
+void TestSubtitles() {
+    SubtitleFile srt;
+    CHECK(ParseSubtitles(L"1\n00:00:01,000 --> 00:00:03,000\n你好\n世界\n", &srt));
+    CHECK(srt.textAt(2000) == L"你好\n世界");
+    CHECK(srt.textAt(3000).empty());
+    SubtitleFile vtt;
+    CHECK(ParseSubtitles(L"WEBVTT\n\n00:00:04.500 --> 00:00:06.000\nDone\n", &vtt));
+    CHECK(vtt.textAt(5000) == L"Done");
+    SubtitleFile ass;
+    CHECK(ParseSubtitles(L"Dialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,第一行\\N{\\i1}第二行\n", &ass));
+    CHECK(ass.textAt(1500) == L"第一行\n第二行");
+}
+
 void TestWav() {
     const auto path = std::filesystem::temp_directory_path() / L"lumina-tone-test.wav";
     CHECK(WriteToneWav(path.wstring(), 1));
@@ -197,6 +248,7 @@ int main() {
     TestSettings();
     TestRemote();
     TestFrameZoom();
+    TestSubtitles();
     TestWav();
     if (gFailures != 0) {
         std::cerr << gFailures << " 项失败\n";

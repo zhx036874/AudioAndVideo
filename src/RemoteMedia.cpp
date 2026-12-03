@@ -675,78 +675,112 @@ FtpResult DownloadFtp(const FtpRequest& request) {
         }
     }
     std::error_code ec;
-    if (remoteSize > 0 && std::filesystem::is_regular_file(result.path, ec) && std::filesystem::file_size(result.path, ec) == static_cast<std::uintmax_t>(remoteSize)) {
+    const auto partial = std::filesystem::path(result.path.wstring() + L".part");
+    const bool hasFinal = std::filesystem::is_regular_file(result.path, ec);
+    const auto finalSize = hasFinal ? std::filesystem::file_size(result.path, ec) : 0;
+    ec.clear();
+    const bool hasPart = std::filesystem::is_regular_file(partial, ec);
+    const auto partSize = hasPart ? std::filesystem::file_size(partial, ec) : 0;
+    const FtpResume plan = PlanFtpResume(remoteSize, finalSize, hasFinal, partSize, hasPart);
+    if (plan.useExisting) {
         result.ok = true;
         if (request.progress) {
             request.progress(remoteSize, remoteSize);
         }
         return result;
     }
-    if (!control.sendLine("PASV", request.cancel)) {
-        result.canceled = true;
+    if (plan.renamePart) {
+        std::filesystem::rename(partial, result.path, ec);
+        if (ec) {
+            result.error = L"无法保存下载的文件";
+            return result;
+        }
+        result.ok = true;
+        if (request.progress) {
+            request.progress(remoteSize, remoteSize);
+        }
         return result;
     }
-    code = control.readReply(&reply, request.cancel);
-    int dataPort = 0;
-    if (code != 227 || !ParsePassive(reply, &dataPort)) {
-        result.error = L"FTP 服务器没有打开被动模式";
-        return result;
+    std::int64_t offset = plan.offset;
+    if (offset == 0 && hasPart) {
+        std::filesystem::remove(partial, ec);
     }
-    // 数据连接连回原来的主机，只用 PASV 给的端口。服务器在 NAT 后常会报内网地址。
-    SocketGuard data = ConnectTo(request.address.host, dataPort, request.cancel, &error);
-    if (!data) {
-        result.canceled = request.cancel != nullptr && request.cancel->tripped();
-        result.error = result.canceled ? L"" : L"无法建立 FTP 数据连接";
+
+    auto openData = [&](SocketGuard* data) -> bool {
+        if (offset > 0) {
+            if (!control.sendLine("REST " + std::to_string(offset), request.cancel)) {
+                result.canceled = true;
+                return false;
+            }
+            const int rest = control.readReply(&reply, request.cancel);
+            if (rest != 350) {
+                offset = 0;
+                std::filesystem::remove(partial, ec);
+            }
+        }
+        if (!control.sendLine("PASV", request.cancel)) {
+            result.canceled = true;
+            return false;
+        }
+        code = control.readReply(&reply, request.cancel);
+        int dataPort = 0;
+        if (code != 227 || !ParsePassive(reply, &dataPort)) {
+            result.error = L"FTP 服务器没有打开被动模式";
+            return false;
+        }
+        // 数据连接连回原来的主机，只用 PASV 给的端口。服务器在 NAT 后常会报内网地址。
+        *data = ConnectTo(request.address.host, dataPort, request.cancel, &error);
+        if (!*data) {
+            result.canceled = request.cancel != nullptr && request.cancel->tripped();
+            result.error = result.canceled ? L"" : L"无法建立 FTP 数据连接";
+            return false;
+        }
+        return true;
+    };
+
+    SocketGuard data;
+    if (!openData(&data)) {
         return result;
     }
     std::string retrPath = request.address.path;
-    if (!control.sendLine("RETR " + retrPath, request.cancel)) {
-        result.canceled = true;
+    auto retr = [&]() -> bool {
+        if (!control.sendLine("RETR " + retrPath, request.cancel)) {
+            result.canceled = true;
+            return false;
+        }
+        code = control.readReply(&reply, request.cancel);
+        return true;
+    };
+    if (!retr()) {
         return result;
     }
-    code = control.readReply(&reply, request.cancel);
     if (code == 550 && !retrPath.empty() && retrPath.front() == '/') {
         retrPath.erase(retrPath.begin());
         data.reset();
-        if (!control.sendLine("PASV", request.cancel)) {
-            result.canceled = true;
+        if (!openData(&data) || !retr()) {
             return result;
         }
-        code = control.readReply(&reply, request.cancel);
-        if (code != 227 || !ParsePassive(reply, &dataPort)) {
-            result.error = L"FTP 上找不到这个文件";
-            return result;
-        }
-        data = ConnectTo(request.address.host, dataPort, request.cancel, &error);
-        if (!data) {
-            result.error = L"无法建立 FTP 数据连接";
-            return result;
-        }
-        if (!control.sendLine("RETR " + retrPath, request.cancel)) {
-            result.canceled = true;
-            return result;
-        }
-        code = control.readReply(&reply, request.cancel);
     }
     if (code != 150 && code != 125) {
         result.error = code == 550 ? L"FTP 上找不到这个文件" : L"FTP 拒绝传输这个文件";
         return result;
     }
     std::filesystem::create_directories(result.path.parent_path(), ec);
-    const auto partial = std::filesystem::path(result.path.wstring() + L".part");
-    std::ofstream output(partial, std::ios::binary | std::ios::trunc);
+    std::ofstream output(partial, std::ios::binary | (offset > 0 ? std::ios::app : std::ios::trunc));
     if (!output) {
         result.error = L"无法写入临时文件";
         return result;
     }
-    std::int64_t got = 0;
+    std::int64_t got = offset;
     auto lastNote = std::chrono::steady_clock::now();
+    if (request.progress && offset > 0) {
+        request.progress(got, remoteSize);
+    }
     char buffer[16 * 1024];
     for (;;) {
         const int waited = WaitSocket(data.get(), false, request.cancel);
         if (waited == 0) {
             output.close();
-            std::filesystem::remove(partial, ec);
             result.canceled = true;
             return result;
         }
@@ -759,7 +793,6 @@ FtpResult DownloadFtp(const FtpRequest& request) {
         }
         if (bytes < 0) {
             output.close();
-            std::filesystem::remove(partial, ec);
             result.canceled = request.cancel != nullptr && request.cancel->tripped();
             result.error = result.canceled ? L"" : L"FTP 传输中断";
             return result;
@@ -767,13 +800,13 @@ FtpResult DownloadFtp(const FtpRequest& request) {
         output.write(buffer, bytes);
         if (!output) {
             output.close();
-            std::filesystem::remove(partial, ec);
             result.error = L"写入临时文件失败";
             return result;
         }
         got += bytes;
         const auto now = std::chrono::steady_clock::now();
         if (request.progress && now - lastNote >= std::chrono::milliseconds(200)) {
+            output.flush();
             request.progress(got, remoteSize);
             lastNote = now;
         }
@@ -781,8 +814,10 @@ FtpResult DownloadFtp(const FtpRequest& request) {
     output.close();
     data.reset();
     code = control.readReply(&reply, request.cancel);
-    if (code / 100 != 2) {
-        std::filesystem::remove(partial, ec);
+    if (code / 100 != 2 || (remoteSize > 0 && got != remoteSize)) {
+        if (remoteSize > 0 && got > remoteSize) {
+            std::filesystem::remove(partial, ec);
+        }
         result.error = L"FTP 没有完成传输";
         return result;
     }

@@ -40,6 +40,8 @@
           <button type="button" id="menuFull">全屏</button>
           <button type="button" id="menuZoom">放大画面</button>
           <button type="button" id="menuLoupe">放大镜</button>
+          <button type="button" id="menuSub">加载字幕</button>
+          <button type="button" id="menuSubOff">关闭字幕</button>
         </div>
       </details>
       <details class="menu">
@@ -59,6 +61,7 @@
     <section id="stage" aria-label="播放画面">
       <video id="player" playsinline preload="metadata"></video>
       <canvas id="loupe" width="336" height="336" hidden></canvas>
+      <p id="subs" hidden></p>
       <div id="overlay">
         <div id="ring" style="--p: 0"></div>
         <p id="overlayTitle">尚未播放</p>
@@ -136,6 +139,7 @@
     <form method="dialog"><button class="primary">关闭</button></form>
   </dialog>
 
+  <input id="subInput" type="file" hidden accept=".srt,.vtt,.ass,.ssa,text/vtt,application/x-subrip">
   <input id="fileInput" type="file" multiple hidden accept="video/*,audio/*,.m3u,.m3u8,.mp4,.webm,.mp3,.wav,.ogg,.m4a,.flac">
   <input id="addInput" type="file" multiple hidden accept="video/*,audio/*,.m3u,.m3u8,.mp4,.webm,.mp3,.wav,.ogg,.m4a,.flac">
   <input id="dirInput" type="file" webkitdirectory multiple hidden>

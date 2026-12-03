@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <string>
 
@@ -69,6 +70,8 @@ constexpr UINT IDM_TOGGLE_LIST = 41401;
 constexpr UINT IDM_FULLSCREEN = 41402;
 constexpr UINT IDM_ZOOM = 41404;
 constexpr UINT IDM_LOUPE = 41405;
+constexpr UINT IDM_SUBTITLE_OPEN = 41406;
+constexpr UINT IDM_SUBTITLE_TOGGLE = 41407;
 constexpr UINT IDM_ESCAPE = 41403;
 constexpr UINT IDM_TEST_TONE = 41501;
 constexpr UINT IDM_SHORTCUTS = 41502;
@@ -93,6 +96,21 @@ const Gdiplus::Color kAccentDeep(255, 86, 112, 214);
 const Gdiplus::Color kDanger(255, 230, 104, 122);
 const Gdiplus::Color kTrack(255, 48, 48, 62);
 const Gdiplus::Color kWhite(255, 248, 248, 252);
+
+std::wstring DownloadAmount(std::int64_t bytes) {
+    if (bytes < 0) {
+        bytes = 0;
+    }
+    if (bytes < 1024) {
+        return std::to_wstring(bytes) + L" B";
+    }
+    if (bytes < 1024 * 1024) {
+        return std::to_wstring(bytes / 1024) + L" KB";
+    }
+    wchar_t buf[32]{};
+    swprintf_s(buf, L"%.1f MB", static_cast<double>(bytes) / 1048576.0);
+    return buf;
+}
 
 bool Empty(const RECT& r) {
     return r.right <= r.left || r.bottom <= r.top;
@@ -378,6 +396,14 @@ MainWindow::~MainWindow() {
         DestroyWindow(loupeHost_);
         loupeHost_ = nullptr;
         loupeMag_ = nullptr;
+    }
+    if (subtitleHwnd_ != nullptr) {
+        DestroyWindow(subtitleHwnd_);
+        subtitleHwnd_ = nullptr;
+    }
+    if (subtitleBitmap_ != nullptr) {
+        DeleteObject(subtitleBitmap_);
+        subtitleBitmap_ = nullptr;
     }
     if (loupeReady_) {
         MagUninitialize();
@@ -877,6 +903,8 @@ void MainWindow::onCreate() {
     lastActivity_ = GetTickCount();
     GetCursorPos(&lastCursor_);
     SetTimer(hwnd_, 1, 100, nullptr);
+    subtitleHwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP,
+                                    0, 0, 0, 0, hwnd_, nullptr, instance_, nullptr);
     layout();
     if (video_ != nullptr) {
         ShowWindow(video_, SW_HIDE);
@@ -932,6 +960,9 @@ void MainWindow::createMenu() {
     AppendMenuW(view, MF_STRING, IDM_FULLSCREEN, L"全屏\tF");
     AppendMenuW(view, MF_STRING, IDM_ZOOM, L"放大画面");
     AppendMenuW(view, MF_STRING, IDM_LOUPE, L"放大镜");
+    AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(view, MF_STRING, IDM_SUBTITLE_OPEN, L"加载字幕…");
+    AppendMenuW(view, MF_STRING, IDM_SUBTITLE_TOGGLE, L"显示字幕");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(view), L"视图");
 
     HMENU help = CreatePopupMenu();
@@ -979,6 +1010,8 @@ void MainWindow::createAccel() {
 void MainWindow::updateMenu(HMENU menu) {
     CheckMenuItem(menu, IDM_TOGGLE_LIST, MF_BYCOMMAND | (playlistVisible_ ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(menu, IDM_FULLSCREEN, MF_BYCOMMAND | (fullscreen_ ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(menu, IDM_SUBTITLE_TOGGLE, MF_BYCOMMAND | (subtitlesOn_ ? MF_CHECKED : MF_UNCHECKED));
+    EnableMenuItem(menu, IDM_SUBTITLE_TOGGLE, MF_BYCOMMAND | (subtitles_.cues.empty() ? MF_GRAYED : MF_ENABLED));
     CheckMenuRadioItem(menu, IDM_LOOP_OFF, IDM_LOOP_ALL, IDM_LOOP_OFF + static_cast<UINT>(repeat_), MF_BYCOMMAND);
     CheckMenuRadioItem(menu, IDM_SPEED_BASE, IDM_SPEED_BASE + 5, IDM_SPEED_BASE + static_cast<UINT>(NearestSpeed(rate_)), MF_BYCOMMAND);
     EnableMenuItem(menu, IDM_PREV, MF_BYCOMMAND | (playlist_.empty() ? MF_GRAYED : MF_ENABLED));
@@ -1175,6 +1208,27 @@ void MainWindow::onCommand(UINT id) {
         break;
     case IDM_LOUPE:
         toggleLoupe();
+        break;
+    case IDM_SUBTITLE_OPEN: {
+        std::vector<wchar_t> buffer(32768, L'\0');
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_;
+        ofn.lpstrFilter = L"字幕\0*.srt;*.vtt;*.ass;*.ssa\0所有文件\0*.*\0";
+        ofn.lpstrFile = buffer.data();
+        ofn.nMaxFile = static_cast<DWORD>(buffer.size());
+        ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+        ofn.lpstrTitle = L"加载字幕";
+        if (GetOpenFileNameW(&ofn)) {
+            loadSubtitleFile(buffer.data(), true);
+        }
+        break;
+    }
+    case IDM_SUBTITLE_TOGGLE:
+        subtitlesOn_ = !subtitlesOn_;
+        subtitleShown_.clear();
+        updateSubtitleOverlay();
+        setStatus(subtitlesOn_ ? L"字幕已显示" : L"字幕已关闭", false, 1500);
         break;
     case IDM_ESCAPE:
         if (fullscreen_) {
@@ -1375,11 +1429,35 @@ void PaintUi(MainWindow& window, Gdiplus::Graphics& g) {
                     g.FillRectangle(&bar, row.left, row.top + window.scale(8), window.scale(3), row.bottom - row.top - window.scale(16));
                 }
                 std::wstring name = item->title.empty() ? FileStemOf(item->path) : item->title;
+                const bool fetching = index == window.downloadIndex_ && window.downloadGot_ >= 0;
+                std::wstring mark;
+                if (fetching) {
+                    if (window.downloadTotal_ > 0) {
+                        int percent = static_cast<int>(window.downloadGot_ * 100 / window.downloadTotal_);
+                        if (percent > 100) {
+                            percent = 100;
+                        }
+                        mark = std::to_wstring(percent) + L"%";
+                        const float span = static_cast<float>(row.right - row.left - window.scale(20));
+                        const float filled = span * static_cast<float>(percent) / 100.f;
+                        const float barY = static_cast<float>(row.bottom - window.scale(6));
+                        const float barX = static_cast<float>(row.left + window.scale(12));
+                        Gdiplus::SolidBrush track(kTrack);
+                        g.FillRectangle(&track, barX, barY, span, static_cast<float>(window.scale(3)));
+                        if (filled > 0.f) {
+                            Gdiplus::SolidBrush prog(kAccent);
+                            g.FillRectangle(&prog, barX, barY, filled, static_cast<float>(window.scale(3)));
+                        }
+                    } else {
+                        mark = std::to_wstring(window.downloadGot_ / 1024) + L" KB";
+                    }
+                }
                 Gdiplus::RectF nameRc(static_cast<float>(row.left + window.scale(12)), static_cast<float>(row.top), static_cast<float>(row.right - row.left - window.scale(78)),
                                       static_cast<float>(row.bottom - row.top));
                 DrawLabel(g, current ? window.fonts_->bold.get() : window.fonts_->ui.get(), name, nameRc, current ? kWhite : kText, Gdiplus::StringAlignmentNear);
                 Gdiplus::RectF durRc(static_cast<float>(row.right - window.scale(64)), nameRc.Y, static_cast<float>(window.scale(56)), nameRc.Height);
-                DrawLabel(g, window.fonts_->small.get(), item->durationHns > 0 ? FormatMediaTime(item->durationHns) : L"", durRc, kDim, Gdiplus::StringAlignmentFar);
+                DrawLabel(g, window.fonts_->small.get(), fetching ? mark : (item->durationHns > 0 ? FormatMediaTime(item->durationHns) : L""), durRc, fetching ? kAccent : kDim,
+                          Gdiplus::StringAlignmentFar);
             }
             const RECT thumb = window.thumbRect();
             if (!Empty(thumb)) {
@@ -1394,6 +1472,51 @@ void PaintUi(MainWindow& window, Gdiplus::Graphics& g) {
         Gdiplus::Pen line(kLine, 1.f);
         g.DrawLine(&line, static_cast<INT>(window.lay_.controls.left), static_cast<INT>(window.lay_.controls.top),
                    static_cast<INT>(window.lay_.controls.right), static_cast<INT>(window.lay_.controls.top));
+
+        if (!Empty(window.lay_.fetch)) {
+            const RECT& card = window.lay_.fetch;
+            FillRound(g, RF(card), static_cast<float>(window.scale(8)), kPanel);
+            std::wstring state = L"下载中";
+            Gdiplus::Color stateColor = kAccent;
+            float fetched = 0.f;
+            if (window.downloadPhase_ == 2) {
+                state = L"下载成功";
+                stateColor = Gdiplus::Color(255, 126, 214, 158);
+                fetched = 1.f;
+            } else if (window.downloadPhase_ == 3) {
+                state = L"下载失败";
+                stateColor = kDanger;
+                if (window.downloadTotal_ > 0) {
+                    fetched = std::clamp(static_cast<float>(static_cast<double>(window.downloadGot_) / static_cast<double>(window.downloadTotal_)), 0.f, 1.f);
+                }
+            } else if (window.downloadTotal_ > 0) {
+                int percent = static_cast<int>(window.downloadGot_ * 100 / window.downloadTotal_);
+                if (percent > 100) {
+                    percent = 100;
+                }
+                if (percent < 0) {
+                    percent = 0;
+                }
+                state = std::to_wstring(percent) + L"%";
+                fetched = static_cast<float>(percent) / 100.f;
+            }
+            const float stateW = static_cast<float>(window.scale(88));
+            Gdiplus::RectF nameRc(static_cast<float>(card.left + window.scale(12)), static_cast<float>(card.top + window.scale(4)),
+                                  static_cast<float>(card.right - card.left) - stateW - window.scale(20), static_cast<float>(window.scale(18)));
+            DrawLabel(g, window.fonts_->small.get(), window.downloadName_.empty() ? L"FTP 下载" : window.downloadName_, nameRc, kText, Gdiplus::StringAlignmentNear);
+            Gdiplus::RectF stateRc(static_cast<float>(card.right) - stateW - window.scale(8), nameRc.Y, stateW, nameRc.Height);
+            DrawLabel(g, window.fonts_->small.get(), state, stateRc, stateColor, Gdiplus::StringAlignmentFar);
+            Gdiplus::RectF noteRc(nameRc.X, nameRc.Y + nameRc.Height, nameRc.Width + stateW, static_cast<float>(window.scale(16)));
+            DrawLabel(g, window.fonts_->small.get(), window.downloadNote_, noteRc, window.downloadPhase_ == 3 ? kDanger : kDim, Gdiplus::StringAlignmentNear);
+            const float barH = static_cast<float>(window.scale(4));
+            Gdiplus::RectF track(nameRc.X, static_cast<float>(card.bottom) - barH - window.scale(6), static_cast<float>(card.right - card.left) - window.scale(24), barH);
+            FillRound(g, track, barH / 2.f, kTrack);
+            if (fetched > 0.f) {
+                Gdiplus::RectF filled = track;
+                filled.Width = std::max(barH, track.Width * fetched);
+                FillRound(g, filled, barH / 2.f, window.downloadPhase_ == 3 ? kDanger : (window.downloadPhase_ == 2 ? stateColor : kAccent));
+            }
+        }
 
         const RECT& seek = window.lay_.seek;
         const float midY = (seek.top + seek.bottom) / 2.f;
@@ -1493,9 +1616,13 @@ void MainWindow::onTimer() {
     if (!statusError_ && !status_.empty() && GetTickCount() > statusUntil_) {
         status_.clear();
     }
+    if (downloadPhase_ >= 2 && downloadUntil_ != 0 && GetTickCount() > downloadUntil_) {
+        hideDownloadBar();
+    }
     if (cursorHidden()) {
         SetCursor(nullptr);
     }
+    updateSubtitleOverlay();
     invalidate();
 }
 
@@ -1879,7 +2006,8 @@ void MainWindow::layout() {
     const int height = std::max(0L, client.bottom);
     const bool list = listShown();
     const int header = chrome_ ? scale(64) : 0;
-    const int controls = chrome_ ? scale(96) : 0;
+    const int fetchH = chrome_ && downloadPhase_ != 0 ? scale(64) : 0;
+    const int controls = chrome_ ? scale(96) + fetchH : 0;
     const int listW = list ? scale(300) : 0;
     lay_.header = {0, 0, width, header};
     lay_.controls = {0, height - controls, width, height};
@@ -1897,7 +2025,12 @@ void MainWindow::layout() {
         lay_.logo = lay_.title = lay_.listBtn = {};
     }
     if (controls > 0) {
-        const int seekTop = lay_.controls.top + scale(12);
+        if (fetchH > 0) {
+            lay_.fetch = {pad, lay_.controls.top + scale(8), width - pad, lay_.controls.top + scale(8) + scale(52)};
+        } else {
+            lay_.fetch = {};
+        }
+        const int seekTop = lay_.controls.top + fetchH + scale(12);
         lay_.seek = {pad, seekTop, width - pad, seekTop + scale(18)};
         const int y = lay_.controls.top + scale(40);
         const int small = scale(36);
@@ -1928,7 +2061,7 @@ void MainWindow::layout() {
         right = lay_.volume.left - scale(6);
         lay_.mute = {right - small, y + scale(6), right, y + scale(6) + small};
     } else {
-        lay_.seek = lay_.prev = lay_.play = lay_.next = lay_.time = {};
+        lay_.fetch = lay_.seek = lay_.prev = lay_.play = lay_.next = lay_.time = {};
         lay_.mute = lay_.volume = lay_.speed = lay_.loop = lay_.zoom = lay_.loupe = {};
     }
     if (list) {
@@ -2274,6 +2407,32 @@ void MainWindow::stopRemote() {
     }
 }
 
+void MainWindow::showDownloadBar(const std::wstring& name) {
+    const bool opened = downloadPhase_ == 0;
+    downloadPhase_ = 1;
+    downloadName_ = name.empty() ? L"FTP 下载" : name;
+    downloadNote_ = L"正在连接…";
+    downloadUntil_ = 0;
+    downloadGot_ = 0;
+    downloadTotal_ = -1;
+    if (opened) {
+        layout();
+    }
+    invalidate();
+}
+
+void MainWindow::hideDownloadBar() {
+    if (downloadPhase_ == 0) {
+        return;
+    }
+    downloadPhase_ = 0;
+    downloadUntil_ = 0;
+    downloadIndex_ = -1;
+    downloadGot_ = -1;
+    layout();
+    invalidate();
+}
+
 void MainWindow::startFtp(int index, bool autoPlay) {
     const PlaylistItem* item = playlist_.item(index);
     if (item == nullptr) {
@@ -2282,13 +2441,16 @@ void MainWindow::startFtp(int index, bool autoPlay) {
     const RemoteAddress address = ParseRemote(item->path);
     const int token = remoteToken_;
     remoteCancel_.reset();
+    downloadIndex_ = index;
+    const std::wstring name = item->title.empty() ? address.name : item->title;
+    showDownloadBar(name);
     setStatus(L"正在从 FTP 下载…", false, 600000);
     remoteThread_ = std::thread([this, address, token, index, autoPlay]() {
         FtpRequest request;
         request.address = address;
         request.destination = RemoteCachePath(address);
         request.cancel = &remoteCancel_;
-        request.progress = [this, token](std::int64_t got, std::int64_t total) {
+        request.progress = [this, token, index](std::int64_t got, std::int64_t total) {
             std::wstring status = L"正在下载 ";
             status += std::to_wstring(got / 1024) + L" KB";
             if (total > 0) {
@@ -2300,6 +2462,9 @@ void MainWindow::startFtp(int index, bool autoPlay) {
             }
             remoteUpdate_ = {};
             remoteUpdate_.token = token;
+            remoteUpdate_.index = index;
+            remoteUpdate_.got = got;
+            remoteUpdate_.total = total;
             remoteUpdate_.status = status;
             PostMessageW(hwnd_, WM_REMOTE, 0, 0);
         };
@@ -2331,22 +2496,58 @@ void MainWindow::onRemote() {
         return;
     }
     if (!update.done) {
+        downloadIndex_ = update.index;
+        downloadGot_ = update.got;
+        downloadTotal_ = update.total;
+        downloadPhase_ = 1;
+        if (update.total > 0) {
+            downloadNote_ = DownloadAmount(update.got) + L" / " + DownloadAmount(update.total);
+        } else {
+            downloadNote_ = L"已下载 " + DownloadAmount(update.got);
+        }
         setStatus(update.status, false, 600000);
         return;
     }
+    downloadIndex_ = -1;
     if (update.canceled) {
+        hideDownloadBar();
         return;
     }
     if (!update.ok) {
-        setStatus(update.status.empty() ? L"FTP 下载失败" : update.status, true);
+        const bool opened = downloadPhase_ == 0;
+        downloadPhase_ = 3;
+        downloadNote_ = update.status.empty() ? L"FTP 下载失败" : update.status;
+        downloadUntil_ = GetTickCount() + 8000;
+        if (opened) {
+            layout();
+        }
+        setStatus(downloadNote_, true);
         return;
+    }
+    {
+        const bool opened = downloadPhase_ == 0;
+        downloadPhase_ = 2;
+        downloadNote_ = L"文件已保存，正在打开";
+        downloadUntil_ = GetTickCount() + 5000;
+        if (downloadTotal_ > 0) {
+            downloadGot_ = downloadTotal_;
+        }
+        if (opened) {
+            layout();
+        }
     }
     if (playlist_.item(update.index) == nullptr || playlist_.current() != update.index) {
+        downloadNote_ = L"下载成功";
+        setStatus(L"下载成功", false, 5000);
+        invalidate();
         return;
     }
-    setStatus(L"正在打开…", false, 15000);
+    setStatus(L"下载成功，正在打开…", false, 5000);
     if (!player_->open(update.local, update.autoPlay)) {
-        setStatus(player_->error().empty() ? L"无法打开下载的文件" : player_->error(), true);
+        downloadPhase_ = 3;
+        downloadNote_ = player_->error().empty() ? L"无法打开下载的文件" : player_->error();
+        downloadUntil_ = GetTickCount() + 8000;
+        setStatus(downloadNote_, true);
     }
     invalidate();
 }
@@ -2469,6 +2670,145 @@ void MainWindow::ensureTags(int index) {
     item->tagsLoaded = true;
 }
 
+void MainWindow::clearSubtitles() {
+    subtitles_ = {};
+    subtitleShown_.clear();
+    if (subtitleHwnd_ != nullptr) {
+        ShowWindow(subtitleHwnd_, SW_HIDE);
+    }
+}
+
+void MainWindow::loadSubtitleFile(const std::wstring& path, bool announce) {
+    SubtitleFile file;
+    std::wstring error;
+    if (!LoadSubtitles(path, &file, &error)) {
+        setStatus(error.empty() ? L"无法读取字幕" : error, true);
+        return;
+    }
+    subtitles_ = std::move(file);
+    subtitlesOn_ = true;
+    subtitleShown_.clear();
+    updateSubtitleOverlay();
+    if (announce) {
+        setStatus(L"已加载 " + std::to_wstring(subtitles_.cues.size()) + L" 条字幕", false, 2500);
+    }
+}
+
+void MainWindow::attachSidecar(const std::wstring& mediaPath) {
+    const std::wstring path = FindSidecarSubtitle(mediaPath);
+    if (!path.empty()) {
+        loadSubtitleFile(path, true);
+    }
+}
+
+void MainWindow::updateSubtitleOverlay() {
+    if (subtitleHwnd_ == nullptr) {
+        return;
+    }
+    std::wstring text;
+    if (subtitlesOn_ && player_ != nullptr && !subtitles_.cues.empty()) {
+        text = subtitles_.textAt(player_->position() / 10000);
+    }
+    RECT video = lay_.video;
+    POINT origin{video.left, video.top};
+    if (hwnd_ != nullptr) {
+        ClientToScreen(hwnd_, &origin);
+    }
+    const int box = video.right - video.left;
+    if (text.empty() || box <= 0 || video.bottom <= video.top) {
+        if (!subtitleShown_.empty()) {
+            subtitleShown_.clear();
+            ShowWindow(subtitleHwnd_, SW_HIDE);
+        }
+        return;
+    }
+    if (text == subtitleShown_ && origin.x == subtitleOrigin_.x && origin.y == subtitleOrigin_.y && box == subtitleWidth_) {
+        return;
+    }
+    const int maxWidth = std::max(scale(40), box - scale(48));
+    Gdiplus::Font font(L"Microsoft YaHei UI", static_cast<Gdiplus::REAL>(scale(20)), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat format;
+    format.SetAlignment(Gdiplus::StringAlignmentCenter);
+    format.SetLineAlignment(Gdiplus::StringAlignmentNear);
+    Gdiplus::RectF measure(0, 0, static_cast<Gdiplus::REAL>(maxWidth), 4000);
+    Gdiplus::RectF bounds;
+    HDC screen = GetDC(nullptr);
+    {
+        Gdiplus::Graphics measureGraphics(screen);
+        measureGraphics.MeasureString(text.c_str(), -1, &font, measure, &format, &bounds);
+    }
+    const int bmpW = std::max(1, static_cast<int>(std::ceil(bounds.Width)) + scale(8));
+    const int bmpH = std::max(1, static_cast<int>(std::ceil(bounds.Height)) + scale(8));
+    Gdiplus::Bitmap bitmap(bmpW, bmpH, PixelFormat32bppPARGB);
+    {
+        Gdiplus::Graphics canvas(&bitmap);
+        canvas.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        canvas.Clear(Gdiplus::Color(0, 0, 0, 0));
+        Gdiplus::SolidBrush shadow(Gdiplus::Color(220, 0, 0, 0));
+        Gdiplus::SolidBrush fill(Gdiplus::Color(255, 255, 255, 255));
+        Gdiplus::RectF layout(static_cast<Gdiplus::REAL>(scale(2)), static_cast<Gdiplus::REAL>(scale(2)), static_cast<Gdiplus::REAL>(maxWidth),
+                              static_cast<Gdiplus::REAL>(bmpH));
+        const int shifts[8][2] = {{-2, 0}, {2, 0}, {0, -2}, {0, 2}, {-2, -2}, {2, -2}, {-2, 2}, {2, 2}};
+        for (const auto& shift : shifts) {
+            Gdiplus::RectF moved = layout;
+            moved.Offset(static_cast<Gdiplus::REAL>(shift[0]), static_cast<Gdiplus::REAL>(shift[1]));
+            canvas.DrawString(text.c_str(), -1, &font, moved, &format, &shadow);
+        }
+        canvas.DrawString(text.c_str(), -1, &font, layout, &format, &fill);
+    }
+    Gdiplus::Rect lockRect(0, 0, bmpW, bmpH);
+    Gdiplus::BitmapData locked{};
+    if (bitmap.LockBits(&lockRect, Gdiplus::ImageLockModeRead, PixelFormat32bppPARGB, &locked) != Gdiplus::Ok || locked.Scan0 == nullptr) {
+        ReleaseDC(nullptr, screen);
+        return;
+    }
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = bmpW;
+    info.bmiHeader.biHeight = -bmpH;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (dib == nullptr || bits == nullptr) {
+        bitmap.UnlockBits(&locked);
+        ReleaseDC(nullptr, screen);
+        if (dib != nullptr) {
+            DeleteObject(dib);
+        }
+        return;
+    }
+    const auto* src = static_cast<const unsigned char*>(locked.Scan0);
+    auto* dst = static_cast<unsigned char*>(bits);
+    const int stride = locked.Stride;
+    for (int y = 0; y < bmpH; ++y) {
+        const unsigned char* row = stride >= 0 ? src + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride)
+                                                : src + static_cast<std::size_t>(bmpH - 1 - y) * static_cast<std::size_t>(-stride);
+        unsigned char* out = dst + static_cast<std::size_t>(y) * static_cast<std::size_t>(bmpW) * 4;
+        std::memcpy(out, row, static_cast<std::size_t>(bmpW) * 4);
+    }
+    bitmap.UnlockBits(&locked);
+    HDC memory = CreateCompatibleDC(screen);
+    HGDIOBJ previous = SelectObject(memory, dib);
+    POINT destination{origin.x + (box - bmpW) / 2, origin.y + (video.bottom - video.top) - bmpH - scale(28)};
+    SIZE size{bmpW, bmpH};
+    POINT source{0, 0};
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(subtitleHwnd_, screen, &destination, &size, memory, &source, 0, &blend, ULW_ALPHA);
+    SelectObject(memory, previous);
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    if (subtitleBitmap_ != nullptr) {
+        DeleteObject(subtitleBitmap_);
+    }
+    subtitleBitmap_ = dib;
+    subtitleShown_ = text;
+    subtitleOrigin_ = origin;
+    subtitleWidth_ = box;
+    ShowWindow(subtitleHwnd_, SW_SHOWNOACTIVATE);
+}
+
 void MainWindow::playIndex(int index, bool autoPlay) {
     if (!player_ || playlist_.item(index) == nullptr) {
         return;
@@ -2476,6 +2816,8 @@ void MainWindow::playIndex(int index, bool autoPlay) {
     resetVideoZoom();
     ++remoteToken_;
     stopRemote();
+    hideDownloadBar();
+    clearSubtitles();
     ensureTags(index);
     playlist_.setCurrent(index);
     selected_ = index;
@@ -2490,6 +2832,8 @@ void MainWindow::playIndex(int index, bool autoPlay) {
     setStatus(L"正在打开…", false, 15000);
     if (!player_->open(playlist_.at(index).path, autoPlay)) {
         setStatus(player_->error().empty() ? L"无法打开文件" : player_->error(), true);
+    } else if (!IsRemoteAddress(playlist_.at(index).path)) {
+        attachSidecar(playlist_.at(index).path);
     }
     saveState();
     invalidate();

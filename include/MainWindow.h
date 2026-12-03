@@ -4,6 +4,7 @@
 #include "Player.h"
 #include "Playlist.h"
 #include "RemoteMedia.h"
+#include "Subtitles.h"
 #include "Settings.h"
 #include "Win.h"
 
@@ -57,6 +58,7 @@ private:
         RECT listBody{};
         RECT scroll{};
         RECT controls{};
+        RECT fetch{};
         RECT seek{};
         RECT prev{};
         RECT play{};
@@ -113,6 +115,12 @@ private:
     std::vector<std::wstring> urlHistory() const;
     void stopRemote();
     void startFtp(int index, bool autoPlay);
+    void showDownloadBar(const std::wstring& name);
+    void hideDownloadBar();
+    void clearSubtitles();
+    void loadSubtitleFile(const std::wstring& path, bool announce);
+    void attachSidecar(const std::wstring& mediaPath);
+    void updateSubtitleOverlay();
     void onRemote();
     int addItem(const std::wstring& path, bool withTags);
     void ensureTags(int index);
@@ -201,6 +209,20 @@ private:
     POINT lastCursor_{};
     std::wstring status_;
     bool statusError_ = false;
+    int downloadIndex_ = -1;
+    std::int64_t downloadGot_ = -1;
+    std::int64_t downloadTotal_ = -1;
+    SubtitleFile subtitles_;
+    bool subtitlesOn_ = true;
+    std::wstring subtitleShown_;
+    POINT subtitleOrigin_{};
+    int subtitleWidth_ = 0;
+    HWND subtitleHwnd_ = nullptr;
+    HBITMAP subtitleBitmap_ = nullptr;
+    int downloadPhase_ = 0;
+    std::wstring downloadName_;
+    std::wstring downloadNote_;
+    DWORD downloadUntil_ = 0;
     DWORD statusUntil_ = 0;
     UINT dpi_ = 96;
     Layout lay_{};
@@ -220,6 +242,8 @@ private:
         bool autoPlay = true;
         std::wstring status;
         std::wstring local;
+        std::int64_t got = 0;
+        std::int64_t total = -1;
     };
 
     FtpCancel remoteCancel_;

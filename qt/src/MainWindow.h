@@ -2,6 +2,7 @@
 
 #include "FrameZoom.h"
 #include "RemoteMedia.h"
+#include "Subtitles.h"
 
 #include <QImage>
 #include <QMainWindow>
@@ -20,6 +21,7 @@ class QAudioOutput;
 class QLabel;
 class QListWidget;
 class QMediaPlayer;
+class QProgressBar;
 class QPushButton;
 class QTimer;
 class QSlider;
@@ -50,6 +52,8 @@ private:
         QString title;
         QString artist;
         qint64 durationMs = 0;
+        qint64 downloadGot = -1;
+        qint64 downloadTotal = -1;
     };
 
     void promptRemote();
@@ -58,6 +62,16 @@ private:
     QStringList urlHistory() const;
     void stopRemote();
     void startFtp(int index);
+    void noteDownload(int index, qint64 got, qint64 total);
+    void clearDownload(int index);
+    void clearSubtitles();
+    void loadSubtitleFile(const QString &path, bool announce);
+    void attachSidecar(const QString &mediaPath);
+    void placeSubtitle();
+    void showDownloadBar(const QString &name);
+    void updateDownloadBar(qint64 got, qint64 total);
+    void finishDownloadBar(bool ok, const QString &message);
+    void hideDownloadBar();
     QUrl sourceFor(const QString &path) const;
     void buildUi();
     void buildMenus();
@@ -120,6 +134,12 @@ private:
     QWidget *listPanel_ = nullptr;
     QLabel *titleLabel_ = nullptr;
     QLabel *statusLabel_ = nullptr;
+    QWidget *downloadBar_ = nullptr;
+    QLabel *downloadTitle_ = nullptr;
+    QLabel *downloadState_ = nullptr;
+    QLabel *downloadDetail_ = nullptr;
+    QProgressBar *downloadProgress_ = nullptr;
+    int downloadSerial_ = 0;
     QLabel *positionLabel_ = nullptr;
     QLabel *durationLabel_ = nullptr;
     QListWidget *list_ = nullptr;
@@ -131,6 +151,9 @@ private:
     QPushButton *loopButton_ = nullptr;
     QPushButton *zoomButton_ = nullptr;
     QPushButton *loupeButton_ = nullptr;
+    QWidget *subtitleBanner_ = nullptr;
+    SubtitleFile subtitles_;
+    bool subtitlesOn_ = true;
     LoupeGlass *loupe_ = nullptr;
     QTimer *loupeTimer_ = nullptr;
     bool loupeOn_ = false;
@@ -139,6 +162,7 @@ private:
     QAction *loopOne_ = nullptr;
     QAction *loopAll_ = nullptr;
     QAction *listAction_ = nullptr;
+    QAction *subtitleAction_ = nullptr;
     QActionGroup *rateGroup_ = nullptr;
 
     QVector<Item> items_;

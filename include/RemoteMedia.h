@@ -57,3 +57,27 @@ struct FtpResult {
 };
 
 FtpResult DownloadFtp(const FtpRequest& request);
+
+// 完整文件直接复用。半截的 .part 用 offset 续传；比服务器更大的半截则从头再下。
+struct FtpResume {
+    bool useExisting = false;
+    bool renamePart = false;
+    std::int64_t offset = 0;
+};
+
+inline FtpResume PlanFtpResume(std::int64_t remoteSize, std::uintmax_t finalSize, bool hasFinal, std::uintmax_t partSize, bool hasPart) {
+    FtpResume plan;
+    if (remoteSize > 0 && hasFinal && finalSize == static_cast<std::uintmax_t>(remoteSize)) {
+        plan.useExisting = true;
+        return plan;
+    }
+    if (remoteSize > 0 && hasPart && partSize == static_cast<std::uintmax_t>(remoteSize)) {
+        plan.renamePart = true;
+        return plan;
+    }
+    if (hasPart && partSize > 0 && partSize <= static_cast<std::uintmax_t>(INT64_MAX) &&
+        (remoteSize <= 0 || partSize < static_cast<std::uintmax_t>(remoteSize))) {
+        plan.offset = static_cast<std::int64_t>(partSize);
+    }
+    return plan;
+}
